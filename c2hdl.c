@@ -1,0 +1,998 @@
+/*
+ * c2hdl.c -- RISC-V objdump to Mealy FSM and parallel superstate HDL.
+ *
+ * Default output uses basic-block superstates.  --no-opt preserves the
+ * original one-instruction-per-state machine for differential regression.
+ * Only ISO C99 and the C standard library are required.
+ */
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define LINE_CAP 4096
+#define OP_CAP 24
+#define ARG_CAP 64
+#define MAX_ARGS 8
+#define BODY_CAP 256
+#define REG_COUNT 31
+
+#define INS_MEMORY 1u
+#define INS_CONTROL 2u
+#define INS_LINK 4u
+
+typedef struct {
+    char *s;
+    size_t len;
+    size_t cap;
+} StrBuf;
+
+typedef struct {
+    uint32_t pc;
+    uint32_t next_pc;
+    uint32_t target;
+    int has_target;
+    unsigned flags;
+    int leader;
+    char op[OP_CAP];
+    char arg[MAX_ARGS][ARG_CAP];
+    int argc;
+    char *body;
+    int mem_load;
+    int mem_write;
+    int mem_size;
+    char mem_rd[ARG_CAP];
+    char mem_of[ARG_CAP];
+    char mem_base[ARG_CAP];
+    char mem_expr[ARG_CAP];
+} Instruction;
+
+typedef struct {
+    const char *input;
+    const char *output;
+    const char *top;
+    const char *cpu;
+    const char *clk;
+    const char *rstb;
+    const char *setb;
+    const char *idle;
+    const char *pc;
+    int debug;
+    int optimize;
+} Config;
+
+static Instruction *ins;
+static size_t ins_count;
+static size_t ins_cap;
+static uint32_t *labels;
+static size_t label_count;
+static size_t label_cap;
+static int reg_used[32];
+static int msb = 31;
+static int unmapped_count;
+
+static const char *const reg_names[REG_COUNT] = {
+    "ra", "sp", "gp", "tp", "t0", "t1", "t2", "t3",
+    "t4", "t5", "t6", "s0", "s1", "s2", "s3", "s4",
+    "s5", "s6", "s7", "s8", "s9", "s10", "s11", "a0",
+    "a1", "a2", "a3", "a4", "a5", "a6", "a7"
+};
+
+static void die(const char *message)
+{
+    fprintf(stderr, "c2hdl: %s\n", message);
+    exit(1);
+}
+
+static void *xmalloc(size_t size)
+{
+    void *p = malloc(size);
+    if (!p)
+        die("out of memory");
+    return p;
+}
+
+static void *xrealloc(void *old, size_t size)
+{
+    void *p = realloc(old, size);
+    if (!p)
+        die("out of memory");
+    return p;
+}
+
+static char *xstrdup(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *copy = xmalloc(n);
+    memcpy(copy, s, n);
+    return copy;
+}
+
+static void copy_string(char *dst, size_t cap, const char *src)
+{
+    size_t n = strlen(src);
+    if (n >= cap) {
+        fprintf(stderr, "c2hdl: token too long: %s\n", src);
+        exit(1);
+    }
+    memcpy(dst, src, n + 1);
+}
+
+static char *trim(char *s)
+{
+    char *end;
+    while (isspace((unsigned char)*s))
+        ++s;
+    end = s + strlen(s);
+    while (end > s && isspace((unsigned char)end[-1]))
+        --end;
+    *end = '\0';
+    return s;
+}
+
+static void sb_init(StrBuf *b)
+{
+    b->cap = BODY_CAP;
+    b->len = 0;
+    b->s = xmalloc(b->cap);
+    b->s[0] = '\0';
+}
+
+static void sb_reserve(StrBuf *b, size_t extra)
+{
+    size_t need = b->len + extra + 1;
+    if (need > b->cap) {
+        while (b->cap < need)
+            b->cap *= 2;
+        b->s = xrealloc(b->s, b->cap);
+    }
+}
+
+static void sb_printf(StrBuf *b, const char *fmt, ...)
+{
+    va_list ap;
+    va_list copy;
+    int n;
+    va_start(ap, fmt);
+    va_copy(copy, ap);
+    n = vsnprintf(NULL, 0, fmt, copy);
+    va_end(copy);
+    if (n < 0)
+        die("string formatting failed");
+    sb_reserve(b, (size_t)n);
+    (void)vsnprintf(b->s + b->len, b->cap - b->len, fmt, ap);
+    va_end(ap);
+    b->len += (size_t)n;
+}
+
+static int parse_integer(const char *s, long long *value)
+{
+    char *end;
+    long long v;
+    if (!s || !*s)
+        return 0;
+    v = strtoll(s, &end, 0);
+    if (*end != '\0')
+        return 0;
+    *value = v;
+    return 1;
+}
+
+static int streq(const char *a, const char *b)
+{
+    return strcmp(a, b) == 0;
+}
+
+static int op_in(const char *op, const char *const *list)
+{
+    size_t i;
+    for (i = 0; list[i]; ++i)
+        if (streq(op, list[i]))
+            return 1;
+    return 0;
+}
+
+static int register_index(const char *name, int rv32e)
+{
+    int i;
+    for (i = 0; i < REG_COUNT; ++i) {
+        if (streq(name, reg_names[i])) {
+            if (rv32e && ((i >= 7 && i <= 10) || (i >= 13 && i <= 22) || i >= 29))
+                return -1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void mark_register(const char *name, int rv32e)
+{
+    int index = register_index(name, rv32e);
+    if (index >= 0)
+        reg_used[index] = 1;
+}
+
+static int is_hex(char c)
+{
+    return isdigit((unsigned char)c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static int parse_label_address(const char *line, uint32_t *address)
+{
+    const char *p = line;
+    char *end;
+    unsigned long value;
+    if (p[0] == '0' && p[1] == 'x')
+        p += 2;
+    if (!is_hex(*p))
+        return 0;
+    value = strtoul(p, &end, 16);
+    while (isspace((unsigned char)*end))
+        ++end;
+    if (*end != '<')
+        return 0;
+    *address = (uint32_t)value;
+    return 1;
+}
+
+static int parse_instruction_address(const char *line, const char **after, uint32_t *address)
+{
+    const char *p = line;
+    char *end;
+    unsigned long value;
+    if (!is_hex(*p))
+        return 0;
+    value = strtoul(p, &end, 16);
+    if (*end != ':')
+        return 0;
+    *address = (uint32_t)value;
+    *after = end + 1;
+    return 1;
+}
+
+static void normalize_args(Instruction *item, char *text)
+{
+    char *p;
+    char *token;
+    for (p = text; *p; ++p) {
+        if (*p == ',' || *p == '(' || *p == ')')
+            *p = ' ';
+    }
+    item->argc = 0;
+    token = strtok(text, " \t\r\n");
+    while (token && item->argc < MAX_ARGS) {
+        long long value;
+        if (token[0] == '#')
+            break;
+        if (streq(token, "fp"))
+            token = (char *)"s0";
+        if (parse_integer(token, &value))
+            (void)snprintf(item->arg[item->argc], ARG_CAP, "%lld", value);
+        else
+            copy_string(item->arg[item->argc], ARG_CAP, token);
+        ++item->argc;
+        token = strtok(NULL, " \t\r\n");
+    }
+}
+
+static const char *arg_at(const Instruction *item, int index)
+{
+    return index < item->argc ? item->arg[index] : "";
+}
+
+static void add_label(uint32_t address)
+{
+    if (label_count == label_cap) {
+        label_cap = label_cap ? label_cap * 2 : 32;
+        labels = xrealloc(labels, label_cap * sizeof(*labels));
+    }
+    labels[label_count++] = address;
+}
+
+static Instruction *add_instruction(uint32_t pc)
+{
+    Instruction *item;
+    if (ins_count == ins_cap) {
+        ins_cap = ins_cap ? ins_cap * 2 : 128;
+        ins = xrealloc(ins, ins_cap * sizeof(*ins));
+    }
+    item = &ins[ins_count++];
+    memset(item, 0, sizeof(*item));
+    item->pc = pc;
+    return item;
+}
+
+static void memory_body(Instruction *item, const char *rd, const char *of,
+                        const char *base, int load, int size, const char *expr)
+{
+    StrBuf b;
+    item->flags |= INS_MEMORY;
+    item->mem_load = load;
+    item->mem_write = !load;
+    item->mem_size = size;
+    copy_string(item->mem_rd, ARG_CAP, rd);
+    copy_string(item->mem_of, ARG_CAP, of);
+    copy_string(item->mem_base, ARG_CAP, base);
+    copy_string(item->mem_expr, ARG_CAP, expr ? expr : "");
+    sb_init(&b);
+    sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= %d; size <= %d; ",
+              of, base, !load, size);
+    if (!load)
+        sb_printf(&b, "wdata <= %s%s; ", rd,
+                  size == 2 ? "" : size == 1 ? "[15:0]" : "[7:0]");
+    sb_printf(&b, "pc <= pc; end else if(valid && !ready) begin pc <= pc; end ");
+    sb_printf(&b, "else if(valid && ready) begin valid <= 0; end");
+    if (load)
+        sb_printf(&b, " if(ready) %s <= %s;", rd, expr);
+    item->body = b.s;
+}
+
+static void simple_body(Instruction *item, const char *fmt,
+                        const char *a, const char *b, const char *c)
+{
+    StrBuf body;
+    sb_init(&body);
+    sb_printf(&body, fmt, a, b, c);
+    item->body = body.s;
+}
+
+static void set_target(Instruction *item, const char *text)
+{
+    long long value;
+    if (parse_integer(text, &value)) {
+        item->target = (uint32_t)value;
+        item->has_target = 1;
+    }
+}
+
+static void translate_instruction(Instruction *item)
+{
+    static const char *const moves[] = {"mv", "li", "move", NULL};
+    static const char *const unary[] = {"not", "neg", "negu", NULL};
+    static const char *const binary_names[] = {
+        "add", "addi", "addu", "addiu", "and", "andi", "nand", "nandi",
+        "or", "ori", "nor", "nori", "xor", "xori", "sll", "slli",
+        "sllv", "sllvi", "srl", "srli", "srlv", "srlvi", "sub", "subi",
+        "subu", "subiu", "mul", "muli", "mulu", "div", "divi", "divu", NULL
+    };
+    static const char *const binary_symbols[] = {
+        "+", "+", "+", "+", "&", "&", "~&", "~&",
+        "|", "|", "~|", "~|", "^", "^", "<<", "<<",
+        "<<", "<<", ">>", ">>", ">>", ">>", "-", "-",
+        "-", "-", "*", "*", "*", "/", "/", "/", NULL
+    };
+    static const char *const br1_names[] = {"beqz", "bnez", "bltz", "bgez", "blez", "bgtz", NULL};
+    static const char *const br1_ops[] = {" == 0", " != 0", " < 0", " >= 0", " <= 0", " > 0", NULL};
+    static const char *const br2_names[] = {"beq", "bne", "blt", "bge", "ble", "bgt", NULL};
+    static const char *const br2_ops[] = {"==", "!=", "<", ">=", "<=", ">", NULL};
+    static const char *const br3_names[] = {"bltu", "bgeu", "bleu", "bgtu", NULL};
+    static const char *const br3_ops[] = {"<", ">=", "<=", ">", NULL};
+    const char *op = item->op;
+    const char *a0 = arg_at(item, 0);
+    const char *a1 = arg_at(item, 1);
+    const char *a2 = arg_at(item, 2);
+    StrBuf b;
+    int i;
+
+    if (op_in(op, moves)) {
+        simple_body(item, "%s <= %s;", a0, a1, "");
+    } else if (streq(op, "mtlo") || streq(op, "mthi")) {
+        simple_body(item, streq(op, "mtlo") ? "LO <= %s;" : "HI <= %s;", a0, "", "");
+    } else if (streq(op, "mflo") || streq(op, "mfhi")) {
+        simple_body(item, streq(op, "mflo") ? "%s <= LO;" : "%s <= HI;", a0, "", "");
+    } else if (streq(op, "zext.b") || streq(op, "zext.h")) {
+        simple_body(item, streq(op, "zext.b") ? "%s <= 32'hff & %s;" : "%s <= 32'hffff & %s;", a0, a1, "");
+    } else if (op_in(op, unary)) {
+        simple_body(item, streq(op, "not") ? "%s <= ~%s;" : "%s <= 0-%s;", a0, a1, "");
+    } else {
+        for (i = 0; binary_names[i]; ++i) {
+            if (streq(op, binary_names[i])) {
+                int shifts = strncmp(op, "sl", 2) == 0 || strncmp(op, "sr", 2) == 0;
+                int immediate = op[strlen(op) - 1] == 'i';
+                sb_init(&b);
+                if (shifts)
+                    sb_printf(&b, "%s <= $unsigned(%s) %s %s;", a0, a1, binary_symbols[i], a2);
+                else if (immediate)
+                    sb_printf(&b, "%s <= $signed(%s) %s $signed(%s);", a0, a1, binary_symbols[i], a2);
+                else
+                    sb_printf(&b, "%s <= $unsigned(%s) %s $unsigned(%s);", a0, a1, binary_symbols[i], a2);
+                item->body = b.s;
+                return;
+            }
+        }
+        if (streq(op, "mulh") || streq(op, "mulhu") || streq(op, "mulhsu")) {
+            sb_init(&b);
+            sb_printf(&b, "%s <= (%s(%s) * %s(%s))>>32;", a0,
+                      streq(op, "mulhu") ? "$unsigned" : "$signed", a1,
+                      streq(op, "mulh") ? "$signed" : "$unsigned", a2);
+            item->body = b.s;
+        } else if (streq(op, "sra") || streq(op, "srai") || streq(op, "srav")) {
+            simple_body(item, "%s <= $signed(%s) >>> %s;", a0, a1, a2);
+        } else if (op_in(op, (const char *const[]){"seq", "sequ", "seqi", "seqiu", "seqz", "sequz", NULL}) ||
+                   op_in(op, (const char *const[]){"sne", "sneu", "snei", "sneiu", "snez", "sneuz", NULL}) ||
+                   op_in(op, (const char *const[]){"slt", "sltu", "slti", "sltiu", "sltz", "sltuz", NULL}) ||
+                   op_in(op, (const char *const[]){"sgt", "sgtu", "sgti", "sgtiu", "sgtz", "sgtuz", NULL})) {
+            const char *relation = op[1] == 'e' ? "==" : op[1] == 'n' ? "!=" : op[1] == 'l' ? "<" : ">";
+            const char *rhs = strlen(op) >= 3 && op[strlen(op) - 1] == 'z' ? "0" : a2;
+            simple_body(item, op[1] == 'e' ? "%s <= (%s == %s) ? 1 : 0;" :
+                              op[1] == 'n' ? "%s <= (%s != %s) ? 1 : 0;" :
+                              op[1] == 'l' ? "%s <= (%s < %s) ? 1 : 0;" :
+                              "%s <= (%s > %s) ? 1 : 0;", a0, a1, rhs);
+            (void)relation;
+        } else if (streq(op, "lui")) {
+            simple_body(item, "%s <= %s << 12;", a0, a1, "");
+        } else if (streq(op, "jal")) {
+            const char *rd = item->argc >= 2 ? a0 : "ra";
+            const char *target = item->argc >= 2 ? a1 : a0;
+            item->flags |= INS_CONTROL | INS_LINK;
+            set_target(item, target);
+            simple_body(item, "pc <= %s;", target, "", "");
+            {
+                StrBuf link;
+                sb_init(&link);
+                sb_printf(&link, "%s %s <= pc + 4;", item->body, rd);
+                free(item->body);
+                item->body = link.s;
+            }
+        } else if (streq(op, "j") || streq(op, "b")) {
+            item->flags |= INS_CONTROL;
+            set_target(item, a0);
+            simple_body(item, "pc <= %s;", a0, "", "");
+        } else if (streq(op, "jalr")) {
+            const char *rd = item->argc >= 3 ? a0 : a1;
+            const char *of = item->argc >= 3 ? a1 : a0;
+            const char *base = item->argc >= 3 ? a2 : a1;
+            item->flags |= INS_CONTROL | INS_LINK;
+            sb_init(&b);
+            sb_printf(&b, "pc <= $signed(%s) + $signed(%s); %s <= pc + 4;", of, base, rd);
+            item->body = b.s;
+        } else if (streq(op, "jr")) {
+            item->flags |= INS_CONTROL;
+            simple_body(item, "pc <= %s;", a0, "", "");
+        } else if (streq(op, "ret")) {
+            item->flags |= INS_CONTROL;
+            simple_body(item, "pc <= ra;", "", "", "");
+        } else {
+            for (i = 0; br1_names[i]; ++i) {
+                if (streq(op, br1_names[i])) {
+                    item->flags |= INS_CONTROL;
+                    set_target(item, a1);
+                    sb_init(&b);
+                    sb_printf(&b, "if($signed(%s)%s) pc <= %s;", a0, br1_ops[i], a1);
+                    item->body = b.s;
+                    return;
+                }
+            }
+            for (i = 0; br2_names[i]; ++i) {
+                if (streq(op, br2_names[i])) {
+                    item->flags |= INS_CONTROL;
+                    set_target(item, a2);
+                    sb_init(&b);
+                    sb_printf(&b, "if($signed(%s) %s $signed(%s)) pc <= %s;", a0, br2_ops[i], a1, a2);
+                    item->body = b.s;
+                    return;
+                }
+            }
+            for (i = 0; br3_names[i]; ++i) {
+                if (streq(op, br3_names[i])) {
+                    item->flags |= INS_CONTROL;
+                    set_target(item, a2);
+                    sb_init(&b);
+                    sb_printf(&b, "if($unsigned(%s) %s $unsigned(%s)) pc <= %s;", a0, br3_ops[i], a1, a2);
+                    item->body = b.s;
+                    return;
+                }
+            }
+            if (streq(op, "auipc")) {
+                simple_body(item, "%s <= pc + (%s << 12);", a0, a1, "");
+            } else if (streq(op, "lw") || streq(op, "lwu")) {
+                memory_body(item, a0, a1, a2, 1, 2, "rdata_w");
+            } else if (streq(op, "lh") || streq(op, "lhu")) {
+                memory_body(item, a0, a1, a2, 1, 1,
+                            streq(op, "lhu") ? "{{16{1'b0}},rdata_h}" : "{{16{rdata_h[15]}},rdata_h}");
+            } else if (streq(op, "lb") || streq(op, "lbu")) {
+                memory_body(item, a0, a1, a2, 1, 0,
+                            streq(op, "lbu") ? "{{24{1'b0}},rdata_b}" : "{{24{rdata_b[7]}},rdata_b}");
+            } else if (streq(op, "sw") || streq(op, "swu")) {
+                memory_body(item, a0, a1, a2, 0, 2, NULL);
+            } else if (streq(op, "sh") || streq(op, "shu")) {
+                memory_body(item, a0, a1, a2, 0, 1, NULL);
+            } else if (streq(op, "sb") || streq(op, "sbu")) {
+                memory_body(item, a0, a1, a2, 0, 0, NULL);
+            } else if (streq(op, "nop")) {
+                item->body = xstrdup("");
+            } else {
+                fprintf(stderr, "c2hdl: warning: unmapped instruction at %08x: %s\n", item->pc, op);
+                item->body = xstrdup("");
+                ++unmapped_count;
+            }
+        }
+    }
+}
+
+static int all_hex_token(const char *s, size_t n)
+{
+    size_t i;
+    if (n < 4)
+        return 0;
+    for (i = 0; i < n; ++i)
+        if (!is_hex(s[i]))
+            return 0;
+    return 1;
+}
+
+static void read_assembly(const Config *cfg)
+{
+    FILE *file = fopen(cfg->input, "r");
+    char line[LINE_CAP];
+    int rv32e = streq(cfg->cpu, "rv32e") || streq(cfg->cpu, "rv32em");
+    if (!file) {
+        fprintf(stderr, "c2hdl: cannot open %s\n", cfg->input);
+        exit(1);
+    }
+    if (streq(cfg->cpu, "rv64i"))
+        msb = 63;
+    while (fgets(line, sizeof(line), file)) {
+        char *text = trim(line);
+        char *semi;
+        const char *after;
+        uint32_t address;
+        char *p;
+        char *token;
+        char *rest;
+        size_t token_len;
+        Instruction *item;
+        int i;
+
+        semi = strchr(text, ';');
+        if (semi)
+            *semi = '\0';
+        text = trim(text);
+        if (!*text)
+            continue;
+        if (parse_label_address(text, &address)) {
+            add_label(address);
+            continue;
+        }
+        if (!parse_instruction_address(text, &after, &address))
+            continue;
+        p = trim((char *)after);
+        token = p;
+        while (*p && !isspace((unsigned char)*p))
+            ++p;
+        token_len = (size_t)(p - token);
+        if (all_hex_token(token, token_len)) {
+            p = trim(p);
+            token = p;
+            while (*p && !isspace((unsigned char)*p))
+                ++p;
+            token_len = (size_t)(p - token);
+        }
+        if (!token_len || token_len >= OP_CAP)
+            continue;
+        item = add_instruction(address);
+        memcpy(item->op, token, token_len);
+        item->op[token_len] = '\0';
+        if (streq(item->op, "ruipc"))
+            copy_string(item->op, OP_CAP, "auipc");
+        rest = trim(p);
+        normalize_args(item, rest);
+        for (i = 0; i < item->argc; ++i)
+            mark_register(item->arg[i], rv32e);
+        translate_instruction(item);
+    }
+    if (ferror(file))
+        die("failed while reading assembly");
+    (void)fclose(file);
+    if (!ins_count)
+        die("no objdump instructions found");
+    reg_used[0] = 1; /* idle detection and the return protocol always use ra0. */
+    {
+        size_t i;
+        for (i = 0; i < ins_count; ++i)
+            ins[i].next_pc = i + 1 < ins_count ? ins[i + 1].pc : ins[i].pc + 4;
+    }
+}
+
+static void mark_leaders(void)
+{
+    size_t i;
+    size_t j;
+    ins[0].leader = 1;
+    for (i = 0; i < label_count; ++i)
+        for (j = 0; j < ins_count; ++j)
+            if (labels[i] == ins[j].pc)
+                ins[j].leader = 1;
+    for (i = 0; i < ins_count; ++i) {
+        if (!(ins[i].flags & INS_CONTROL))
+            continue;
+        if (i + 1 < ins_count)
+            ins[i + 1].leader = 1;
+        if (ins[i].has_target)
+            for (j = 0; j < ins_count; ++j)
+                if (ins[j].pc == ins[i].target)
+                    ins[j].leader = 1;
+    }
+}
+
+static int pc_width(void)
+{
+    uint32_t max_pc = 0;
+    uint64_t limit;
+    int bits = 1;
+    size_t i;
+    for (i = 0; i < ins_count; ++i)
+        if (ins[i].pc > max_pc)
+            max_pc = ins[i].pc;
+    limit = (uint64_t)max_pc + 4;
+    while (bits < 32 && ((uint64_t)1 << bits) <= limit)
+        ++bits;
+    return bits;
+}
+
+static uint32_t max_instruction_pc(void)
+{
+    uint32_t result = 0;
+    size_t i;
+    for (i = 0; i < ins_count; ++i)
+        if (ins[i].pc > result)
+            result = ins[i].pc;
+    return result;
+}
+
+static void emit_register_ports(FILE *out, int initial)
+{
+    int i;
+    for (i = 0; i < REG_COUNT; ++i)
+        if (reg_used[i])
+            fprintf(out, ", %s%s", reg_names[i], initial ? "0" : "");
+}
+
+static void emit_initial_registers(FILE *out)
+{
+    int i;
+    for (i = 0; i < REG_COUNT; ++i)
+        if (reg_used[i])
+            fprintf(out, "      %s <= %s0;\n", reg_names[i], reg_names[i]);
+}
+
+static void emit_declared_registers(FILE *out)
+{
+    int i;
+    fprintf(out, "reg [%d:0] zero", msb);
+    for (i = 0; i < REG_COUNT; ++i)
+        if (reg_used[i])
+            fprintf(out, ", %s", reg_names[i]);
+    fprintf(out, ";\n");
+}
+
+static void emit_header(FILE *out, const Config *cfg, int pc_bits)
+{
+    uint32_t max_pc = max_instruction_pc();
+    int i;
+    int first = 1;
+    fprintf(out, "module %s (%s, %s, %s, %s, %s, %s0, addr, size, valid, write, wdata, rdata, ready",
+            cfg->top, cfg->clk, cfg->rstb, cfg->setb, cfg->idle, cfg->pc, cfg->pc);
+    emit_register_ports(out, 1);
+    fprintf(out, ");\n");
+    fprintf(out, "input %s, %s;\n", cfg->clk, cfg->rstb);
+    fprintf(out, "input %s;\n", cfg->setb);
+    fprintf(out, "output reg %s;\n", cfg->idle);
+    fprintf(out, "output reg [%d:0] %s;\n", pc_bits - 1, cfg->pc);
+    fprintf(out, "input [%d:0] %s0;\n", pc_bits - 1, cfg->pc);
+    fprintf(out, "output reg [%d:0] addr;\n", msb);
+    fprintf(out, "output reg [2:0] size;\n");
+    fprintf(out, "output reg valid, write;\n");
+    fprintf(out, "output reg [%d:0] wdata;\n", msb);
+    fprintf(out, "input [%d:0] rdata;\n", msb);
+    fprintf(out, "input ready;\n");
+    fprintf(out, "input [%d:0] ", msb);
+    for (i = 0; i < REG_COUNT; ++i) {
+        if (reg_used[i]) {
+            fprintf(out, "%s%s0", first ? "" : ", ", reg_names[i]);
+            first = 0;
+        }
+    }
+    fprintf(out, ";\n");
+    fprintf(out, "wire [31:0] rdata_w = rdata;\n");
+    fprintf(out, "wire [15:0] rdata_h = rdata;\n");
+    fprintf(out, "wire [ 7:0] rdata_b = rdata;\n");
+    emit_declared_registers(out);
+    fprintf(out, "always@(negedge %s or posedge %s) begin\n", cfg->rstb, cfg->clk);
+    fprintf(out, "  if(!%s) begin\n", cfg->rstb);
+    fprintf(out, "    zero <= %d'd0;\n", msb + 1);
+    fprintf(out, "    %s <= 1;\n", cfg->idle);
+    fprintf(out, "    valid <= 0;\n    write <= 0;\n    size <= 0;\n    addr = 0;\n  end\n");
+    fprintf(out, "  else begin\n    zero <= %d'd0;\n", msb + 1);
+    fprintf(out, "    if(!%s) begin\n", cfg->setb);
+    fprintf(out, "      %s <= (%s0 > 'h%X) ? 'h%X + 4 : %s0;\n",
+            cfg->pc, cfg->pc, max_pc, max_pc, cfg->pc);
+    emit_initial_registers(out);
+    fprintf(out, "      %s <= 0;\n    end\n", cfg->idle);
+    fprintf(out, "    else if(!%s) begin\n", cfg->idle);
+    if (cfg->optimize)
+        fprintf(out, "      // c2hdl: every optimized superstate assigns its successor explicitly\n");
+    else
+        fprintf(out, "      %s <= (%s > 'h%X) ? 'h%X + 4 : %s + 4;\n",
+                cfg->pc, cfg->pc, max_pc, max_pc, cfg->pc);
+    fprintf(out, "      if(%s == ra0) %s <= 1;\n", cfg->pc, cfg->idle);
+    fprintf(out, "      case(%s)\n", cfg->pc);
+}
+
+static void emit_footer(FILE *out, const Config *cfg)
+{
+    fprintf(out, "        default : %s <= %s;\n", cfg->pc, cfg->pc);
+    fprintf(out, "      endcase\n    end\n  end\nend\nendmodule\n");
+}
+
+static void emit_body(FILE *out, const char *body, int blocking)
+{
+    const char *p = body;
+    while (*p) {
+        if (blocking && p[0] == '<' && p[1] == '=') {
+            fputc('=', out);
+            p += 2;
+        } else {
+            fputc(*p, out);
+            ++p;
+        }
+    }
+}
+
+static void emit_debug(FILE *out, const Config *cfg, const Instruction *item)
+{
+    int i;
+    if (!cfg->debug)
+        return;
+    fprintf(out, "    // %08X: %s", item->pc, item->op);
+    for (i = 0; i < item->argc; ++i)
+        fprintf(out, " %s", item->arg[i]);
+    fputc('\n', out);
+}
+
+static void emit_baseline_group(FILE *out, const Config *cfg, size_t first, size_t last)
+{
+    size_t i;
+    for (i = first; i < last; ++i) {
+        emit_debug(out, cfg, &ins[i]);
+        fprintf(out, "'h%08X : begin ", ins[i].pc);
+        if (ins[i].next_pc != ins[i].pc + 4)
+            fprintf(out, "%s <= %s + %u; ", cfg->pc, cfg->pc, ins[i].next_pc - ins[i].pc);
+        emit_body(out, ins[i].body, 0);
+        fprintf(out, " end\n");
+    }
+}
+
+static void emit_pure_instruction(FILE *out, const Config *cfg, const Instruction *item)
+{
+    emit_debug(out, cfg, item);
+    fprintf(out, "    %s = 'h%X;\n", cfg->pc, item->pc);
+    if (item->flags & INS_CONTROL)
+        fprintf(out, "    %s = 'h%X;\n", cfg->pc, item->next_pc);
+    if (item->body && *item->body) {
+        fputc(' ', out);
+        fputc(' ', out);
+        fputc(' ', out);
+        fputc(' ', out);
+        emit_body(out, item->body, 1);
+        fputc('\n', out);
+    }
+    if (!(item->flags & INS_CONTROL))
+        fprintf(out, "    %s = 'h%X;\n", cfg->pc, item->next_pc);
+}
+
+static void emit_memory_issue(FILE *out, const Config *cfg, const Instruction *item, uint32_t leader)
+{
+    fprintf(out, "      addr = $signed(%s) + $signed(%s); valid <= 1; write <= %d; size <= %d; ",
+            item->mem_of, item->mem_base, item->mem_write, item->mem_size);
+    if (item->mem_write)
+        fprintf(out, "wdata <= %s%s; ", item->mem_rd,
+                item->mem_size == 2 ? "" : item->mem_size == 1 ? "[15:0]" : "[7:0]");
+    fprintf(out, "%s <= 'h%X;\n", cfg->pc, leader);
+}
+
+static void emit_optimized_group(FILE *out, const Config *cfg, size_t first, size_t last)
+{
+    size_t i;
+    size_t memory = last;
+    int has_memory = 0;
+    for (i = first; i < last; ++i)
+        if (ins[i].flags & INS_MEMORY) {
+            memory = i;
+            has_memory = 1;
+            break;
+        }
+    fprintf(out, "'h%08X : begin\n", ins[first].pc);
+    if (ins[first].flags & INS_LINK) {
+        fprintf(out, "    %s <= 'h%X; ", cfg->pc, ins[first].next_pc);
+        emit_body(out, ins[first].body, 0);
+        fprintf(out, "\nend\n");
+        return;
+    }
+    if (!has_memory) {
+        for (i = first; i < last; ++i)
+            emit_pure_instruction(out, cfg, &ins[i]);
+        fprintf(out, "end\n");
+        return;
+    }
+    fprintf(out, "    if(!valid) begin\n");
+    for (i = first; i < memory; ++i)
+        emit_pure_instruction(out, cfg, &ins[i]);
+    emit_memory_issue(out, cfg, &ins[memory], ins[first].pc);
+    fprintf(out, "    end\n");
+    fprintf(out, "    else if(valid && !ready) begin %s <= %s; end\n", cfg->pc, cfg->pc);
+    fprintf(out, "    else if(valid && ready) begin\n      valid <= 0;\n");
+    fprintf(out, "      %s = 'h%X;\n", cfg->pc, ins[memory].next_pc);
+    if (ins[memory].mem_load)
+        fprintf(out, "      %s = %s;\n", ins[memory].mem_rd, ins[memory].mem_expr);
+    for (i = memory + 1; i < last; ++i)
+        emit_pure_instruction(out, cfg, &ins[i]);
+    fprintf(out, "    end\nend\n");
+}
+
+static size_t next_group(size_t first)
+{
+    size_t i = first;
+    int memory_seen = 0;
+    while (i < ins_count) {
+        if (i > first && (ins[i].leader || (ins[i].flags & INS_LINK) ||
+                          (memory_seen && (ins[i].flags & INS_MEMORY))))
+            break;
+        if (ins[i].flags & INS_MEMORY)
+            memory_seen = 1;
+        ++i;
+        if (ins[i - 1].flags & INS_CONTROL)
+            break;
+    }
+    return i;
+}
+
+static void emit_program(FILE *out, const Config *cfg)
+{
+    size_t first = 0;
+    size_t groups = 0;
+    size_t memory_groups = 0;
+    size_t max_group = 0;
+    while (first < ins_count) {
+        size_t last = next_group(first);
+        size_t i;
+        int has_memory = 0;
+        for (i = first; i < last; ++i)
+            if (ins[i].flags & INS_MEMORY)
+                has_memory = 1;
+        if (last - first > max_group)
+            max_group = last - first;
+        if (has_memory)
+            ++memory_groups;
+        if (cfg->optimize)
+            emit_optimized_group(out, cfg, first, last);
+        else
+            emit_baseline_group(out, cfg, first, last);
+        ++groups;
+        first = last;
+    }
+    if (cfg->optimize)
+        fprintf(stderr, "c2hdl: %lu instructions -> %lu superstates, max %lu instructions/state, %lu memory superstates\n",
+                (unsigned long)ins_count, (unsigned long)groups,
+                (unsigned long)max_group, (unsigned long)memory_groups);
+    else
+        fprintf(stderr, "c2hdl: %lu instructions, unoptimized Mealy FSM\n", (unsigned long)ins_count);
+}
+
+static void usage(FILE *out)
+{
+    fprintf(out, "Usage: c2hdl -s file.o.s -t rv32e -o output.v -top module [options]\n");
+    fprintf(out, "  -s FILE       RISC-V objdump -S input (required)\n");
+    fprintf(out, "  -o FILE       Verilog output, default stdout\n");
+    fprintf(out, "  -top NAME     module name, default c2hdl\n");
+    fprintf(out, "  -t CPU        rv32e, rv32em, rv32i, rv32im, or rv64i\n");
+    fprintf(out, "  --no-opt      one instruction per state for differential tests\n");
+    fprintf(out, "  --opt         parallel superstates (default)\n");
+    fprintf(out, "  -g            retain instruction comments in HDL\n");
+    fprintf(out, "  -clk NAME     clock signal, default clk\n");
+    fprintf(out, "  -rstb NAME    active-low reset, default rstb\n");
+    fprintf(out, "  -setb NAME    run enable, default setb\n");
+    fprintf(out, "  -idle NAME    idle output, default idle\n");
+    fprintf(out, "  -pc NAME      state register, default pc\n");
+    fprintf(out, "  -h, --help    show this help\n");
+}
+
+static const char *option_value(int argc, char **argv, int *index)
+{
+    if (*index + 1 >= argc) {
+        fprintf(stderr, "c2hdl: missing value after %s\n", argv[*index]);
+        exit(2);
+    }
+    ++*index;
+    return argv[*index];
+}
+
+int main(int argc, char **argv)
+{
+    Config cfg;
+    FILE *out;
+    int i;
+    cfg.input = NULL;
+    cfg.output = NULL;
+    cfg.top = "c2hdl";
+    cfg.cpu = "rv32e";
+    cfg.clk = "clk";
+    cfg.rstb = "rstb";
+    cfg.setb = "setb";
+    cfg.idle = "idle";
+    cfg.pc = "pc";
+    cfg.debug = 0;
+    cfg.optimize = 1;
+
+    for (i = 1; i < argc; ++i) {
+        if (streq(argv[i], "-s"))
+            cfg.input = option_value(argc, argv, &i);
+        else if (streq(argv[i], "-o"))
+            cfg.output = option_value(argc, argv, &i);
+        else if (streq(argv[i], "-top"))
+            cfg.top = option_value(argc, argv, &i);
+        else if (streq(argv[i], "-t"))
+            cfg.cpu = option_value(argc, argv, &i);
+        else if (streq(argv[i], "-clk"))
+            cfg.clk = option_value(argc, argv, &i);
+        else if (streq(argv[i], "-rstb"))
+            cfg.rstb = option_value(argc, argv, &i);
+        else if (streq(argv[i], "-setb"))
+            cfg.setb = option_value(argc, argv, &i);
+        else if (streq(argv[i], "-idle"))
+            cfg.idle = option_value(argc, argv, &i);
+        else if (streq(argv[i], "-pc"))
+            cfg.pc = option_value(argc, argv, &i);
+        else if (streq(argv[i], "-g"))
+            cfg.debug = 1;
+        else if (streq(argv[i], "--no-opt"))
+            cfg.optimize = 0;
+        else if (streq(argv[i], "--opt"))
+            cfg.optimize = 1;
+        else if (streq(argv[i], "-h") || streq(argv[i], "--help")) {
+            usage(stdout);
+            return 0;
+        } else {
+            fprintf(stderr, "c2hdl: unknown option: %s\n", argv[i]);
+            usage(stderr);
+            return 2;
+        }
+    }
+    if (!cfg.input) {
+        usage(stderr);
+        return 2;
+    }
+    if (!streq(cfg.cpu, "rv32e") && !streq(cfg.cpu, "rv32em") &&
+        !streq(cfg.cpu, "rv32i") && !streq(cfg.cpu, "rv32im") &&
+        !streq(cfg.cpu, "rv64i")) {
+        fprintf(stderr, "c2hdl: unsupported target: %s\n", cfg.cpu);
+        return 2;
+    }
+
+    read_assembly(&cfg);
+    if (cfg.optimize)
+        mark_leaders();
+    out = cfg.output ? fopen(cfg.output, "w") : stdout;
+    if (!out) {
+        fprintf(stderr, "c2hdl: cannot create %s\n", cfg.output);
+        return 1;
+    }
+    emit_header(out, &cfg, pc_width());
+    emit_program(out, &cfg);
+    emit_footer(out, &cfg);
+    if (ferror(out)) {
+        fprintf(stderr, "c2hdl: failed while writing HDL\n");
+        return 1;
+    }
+    if (cfg.output && fclose(out) != 0) {
+        fprintf(stderr, "c2hdl: failed to close %s\n", cfg.output);
+        return 1;
+    }
+    if (unmapped_count)
+        fprintf(stderr, "c2hdl: warning: %d instructions were emitted as NOP\n", unmapped_count);
+    return 0;
+}
+
+/* gcc -std=c99 -O2 -Wall -Wextra -Werror -o c2hdl c2hdl.c */

@@ -8,6 +8,7 @@ C_FILES=()
 LD_ARGS=()
 U_NAMES=()
 OUTPUT_NAME="a.out.v"
+MEALYOPT=0
 show_help() {
   echo "Usage: $0 [options] -c <file.c> -u <symbol>"
   echo ""
@@ -20,6 +21,7 @@ show_help() {
   echo "  -c <file.c>      Source file to compile (can be used multiple times)"
   echo "  -u <symbol>      Keep symbol/entry point (can be used multiple times)"
   echo "  -objdump <cmd>   Path to objdump utility"
+  echo "  -mealyopt        Compact the generated FSM into parallel superstates"
   echo ""
   echo "Example:"
   echo "  $0 -c example/fibonacci.c -o example/fibonacci.o -u fibonacci"
@@ -45,6 +47,10 @@ while [[ $# -gt 0 ]]; do
     -objdump)
       OBJDUMP="$2"
       shift 2
+      ;;
+    -mealyopt)
+      MEALYOPT=1
+      shift
       ;;
     -c)
       C_FILES+=("$2")
@@ -121,4 +127,8 @@ END { print "END;"; }' "${GCOBJ}_32.memh" > "${GCOBJ}.mif"
 for name in "${U_NAMES[@]}"; do
     echo "Generating Verilog for entry: $name"
     sbcl --script asm2hdl.lisp -g -s "$DUMP" -t "$ARCH" -o "${GCOBJ}.v" -top "$BASE"
+    if [[ "$MEALYOPT" -eq 1 ]]; then
+      sbcl --script mealyopt.lisp -i "${GCOBJ}.v" -o "${GCOBJ}.mealyopt.v" || exit 1
+      mv "${GCOBJ}.mealyopt.v" "${GCOBJ}.v"
+    fi
 done

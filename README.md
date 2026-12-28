@@ -18,6 +18,49 @@ Example:
   ./c2hdl.sh -c example/fibonacci.c -o example/fibonacci.o -u fibonacci
 </pre>
 
+## Mealy superstate optimization
+
+`asm2hdl.lisp` maps one RISC-V instruction to one `pc` state. `mealyopt.lisp`
+schedules straight-line instructions into superstates so independent operations
+can be synthesized in parallel and dependent ALU operations become a
+combinational dataflow chain. Each superstate contains at most one memory
+operation; its issue/wait/ready handshake is preserved. Direct branch targets,
+function labels and call return points remain state entry points. JAL/JALR keep
+their original simultaneous nonblocking assignments.
+
+Generate an optimized FSM directly:
+
+<pre>
+./c2hdl.sh -mealyopt -c example/tea.c -o example/tea.o -u tinyenc -u tinydec
+</pre>
+
+Or optimize an existing `asm2hdl.lisp` result without changing its module name:
+
+<pre>
+sbcl --script mealyopt.lisp -i example/tea.o.v -o example/tea.opt.v
+</pre>
+
+The optimizer expects `asm2hdl.lisp -g` input so function labels can be retained
+as entry points. As with the original generator, `pc0` must select a valid entry
+point and `ra0` supplies the idle return address. Superstates trade a longer
+combinational path for fewer cycles; timing constraints still need to be checked
+for the target FPGA.
+
+Rebuild all examples from C and run baseline/optimized simulations with final
+memory and output comparison:
+
+<pre>
+bash test-mealyopt.sh
+# Optional: BUILD_DIR=/tmp/c2hdl-test TIMEOUT=180 bash test-mealyopt.sh
+</pre>
+
+The regression script uses `riscv32-linux-gnu-*` when available and otherwise
+`riscv64-linux-gnu-*`; set `RISCV_PREFIX`, `CC`, `OBJDUMP`, or `OBJCOPY` to
+override tool discovery. `SBCL`, `iverilog`, `vvp`, `hexdump`, and Python 3 are
+also required. Interactive examples stop after the same completed I/O
+transaction in both runs because their `main` functions intentionally loop
+forever.
+
 ## example
 ### prime number search
 ![format](https://github.com/BHa2R00/c2hdl/blob/main/example/20260211213441_499x378_scrot.png)
@@ -38,3 +81,34 @@ Example:
 ![format](https://github.com/BHa2R00/c2hdl/blob/main/example/20260204204710_982x144_scrot.png)
 ### fibonacci
 ![format](https://github.com/BHa2R00/c2hdl/blob/main/example/20260204181818_980x171_scrot.png)
+
+## Standalone C implementation
+
+`c2hdl.c` implements both the original RISC-V assembly to Mealy FSM conversion
+and the parallel superstate optimizer in one ISO C99 program. It does not invoke
+SBCL or require any runtime files other than the input disassembly.
+
+Compile it with the same command recorded at the end of the source file:
+
+<pre>
+gcc -std=c99 -O2 -Wall -Wextra -Werror -o c2hdl c2hdl.c
+</pre>
+
+Generate an optimized FSM directly from `objdump -S` output:
+
+<pre>
+./c2hdl -s example/fibonacci.o.s -t rv32e -top fibonacci -g -o fibonacci.v
+</pre>
+
+The default is `--opt`, which emits parallel superstates. Use `--no-opt` to emit
+the original one-instruction-per-state FSM for differential regression:
+
+<pre>
+./c2hdl --no-opt -s example/fibonacci.o.s -t rv32e -top fibonacci -g -o fibonacci-base.v
+</pre>
+
+Supported targets are `rv32e`, `rv32em`, `rv32i`, `rv32im`, and `rv64i`. The
+`-clk`, `-rstb`, `-setb`, `-idle`, and `-pc` options rename their corresponding
+signals. All eight C examples have been checked against the Lisp implementation
+with identical final memory and program output; the generated optimized modules
+also pass synthesis checks.

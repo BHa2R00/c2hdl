@@ -134,6 +134,8 @@
                   (push (car line) pclist))
                 )
               *asm*)
+         ; idle detection below always reads ra0, including leaf functions.
+         (push "ra" reg)
          (setf reg (remove-duplicates reg :test #'equalp))
          (format t "~S~%" reg)
          (setf *reg* reg)
