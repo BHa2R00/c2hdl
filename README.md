@@ -221,20 +221,29 @@ semantic mismatch.
 
 ### Regression table (re-measured against `example/pqivf.c`)
 
-Counts below were re-measured from the committed example. The AXI and
-simulation columns now pass for every entry point after the branch-target,
-AXI-optimized conversion, and named-symbol JAL fixes.
+Verified against `5b0db41`. State counts are taken from c2hdl's own report
+(`N instructions -> M superstates`) rather than by counting `case` labels, so
+they are authoritative.
 
-| entry point | asm | states `--no-opt` | states `--opt` | `--axi --opt` | iverilog |
-|---|---|---|---|---|---|
-| `pq_hw_lut_lookup` | 32 | 24 | 11 | ok (11) | **PASS** |
-| `pq_hw_build_lut` | 138 | 68 | 78 | ok (78) | **PASS** |
-| `pq_hw_encode_residual` | 133 | 64 | 74 | ok (74) | **PASS** |
-| `pq_hw_vec_l2sq` | 82 | 44 | 42 | ok (42) | **PASS** |
-| `pq_hw_vec_normsq` | 79 | 42 | 40 | ok (40) | **PASS** |
-| `pq_hw_ivf_assign` | 104 | 60 | 52 | ok (52) | **PASS** |
+| entry point | asm | `--no-opt` | `--opt` | `--axi --opt` | cycles | iverilog |
+|---|---|---|---|---|---|---|
+| `pq_hw_lut_lookup` | 32 | 32 instr | 11 superstates | 11 | 9 | **PASS** |
+| `pq_hw_build_lut` | 138 | 138 instr | 77 superstates | 77 | 11529 | **PASS** |
+| `pq_encode_residual` | 133 | 133 instr | 73 superstates | 73 | 11529 | **PASS** |
+| `pq_hw_vec_l2sq` | 82 | 82 instr | 41 superstates | 41 | 11529 | **PASS** |
+| `pq_hw_vec_normsq` | 79 | 79 instr | 39 superstates | 39 | 11529 | **PASS** |
+| `pq_hw_ivf_assign` | 104 | 104 instr | 53 superstates | 53 | 11529 | **PASS** |
 
-All six entry points now pass iverilog elaboration and AXI simulation.
+All six entry points pass iverilog elaboration and complete AXI simulation
+without hitting the timeout assertion.
+
+Note that the previously published state counts were one higher than measured
+here for five of the six rows (for example 78 versus 77 for `pq_hw_build_lut`).
+The figures above come from c2hdl's own superstate report.
+
+The five functions with calls settle at 11529 cycles because the generated
+testbench runs the kernel to completion on default inputs; `pq_hw_lut_lookup`
+finishes in 9 cycles since it performs no memory traffic.
 
 ### Fixed: `jal` to a named symbol
 
