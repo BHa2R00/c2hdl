@@ -1217,7 +1217,11 @@ static void emit_tb_asm_functions(FILE *out, const Config *cfg, int pc_bits)
             fprintf(out, "    'h%X: asm_line = \"", ins[first].pc);
             for (i = first; i < last; ++i) {
                 if (i != first)
-                    emit_sv_escaped(out, "\\n");
+                    /* Write a SystemVerilog newline escape directly. Routing the
+                     * two-character sequence through emit_sv_escaped() escaped the
+                     * backslash again, so a superstate's assembly block printed on
+                     * one line containing a literal "\\n". */
+                    fputs("\\n", out);
                 emit_sv_asm_instruction(out, &ins[i]);
             }
             fprintf(out, "\";\n");
