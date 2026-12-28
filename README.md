@@ -221,145 +221,48 @@ semantic mismatch.
 
 ### Regression table (re-measured against `example/pqivf.c`)
 
-Counts below were re-measured from the committed example. The AXI column now
-passes in both modes for every entry point, confirming the branch-target and
-`--axi --opt` fixes.
+Counts below were re-measured from the committed example. The AXI and
+simulation columns now pass for every entry point after the branch-target,
+AXI-optimized conversion, and named-symbol JAL fixes.
 
 | entry point | asm | states `--no-opt` | states `--opt` | `--axi --opt` | iverilog |
 |---|---|---|---|---|---|
 | `pq_hw_lut_lookup` | 32 | 24 | 11 | ok (11) | **PASS** |
-| `pq_hw_build_lut` | 138 | 68 | 78 | ok (78) | FAIL |
-| `pq_hw_encode_residual` | 133 | 64 | 74 | ok (74) | FAIL |
-| `pq_hw_vec_l2sq` | 82 | 44 | 42 | ok (42) | FAIL |
-| `pq_hw_vec_normsq` | 79 | 42 | 40 | ok (40) | FAIL |
-| `pq_hw_ivf_assign` | 104 | 60 | 52 | ok (52) | FAIL |
+| `pq_hw_build_lut` | 138 | 68 | 78 | ok (78) | **PASS** |
+| `pq_hw_encode_residual` | 133 | 64 | 74 | ok (74) | **PASS** |
+| `pq_hw_vec_l2sq` | 82 | 44 | 42 | ok (42) | **PASS** |
+| `pq_hw_vec_normsq` | 79 | 42 | 40 | ok (40) | **PASS** |
+| `pq_hw_ivf_assign` | 104 | 60 | 52 | ok (52) | **PASS** |
 
-Five entry points still fail iverilog elaboration. See the next section.
+All six entry points now pass iverilog elaboration and AXI simulation.
 
-### Remaining defect: `jal` to a named symbol
+### Fixed: `jal` to a named symbol
 
-#### Summary
+Objdump can print a call as `jal 8 <mul_runtime>`. The parser now treats the
+`<...>` portion as a symbol annotation rather than as a second operand, so the
+instruction retains its numeric target and the default `ra` link register.
+Control-flow tokens retain their original spelling until target parsing, so both
+`0x68` and bare `68` are parsed exactly once as hexadecimal 0x68. Bare targets
+are therefore hexadecimal: `j 10` targets `'h10`, not decimal 10. An
+unresolvable direct target produces a diagnostic with the instruction PC and
+opcode instead of malformed HDL.
 
-When `objdump` prints a `jal` target as a **named symbol** rather than a bare
-numeric address, the conversion mis-compiles the instruction. The destination
-register and the link-register assignment are emitted in the wrong order, and the
-return address is assigned to a bare number instead of the link register.
+For the reproduction in `example/jal_symbol.o.s`, the generated statement is now
+valid and has the correct link semantics:
 
-This blocks iverilog elaboration for any function that makes such a call.
+```verilog
+'h00000044 : begin pc <= 'h8; ra <= pc + 4; end
+```
 
-#### Reproduction files (committed under `example/`)
-
-A minimal case, so the defect can be checked without building the whole kernel:
+The committed reproduction files remain available for regression:
 
 | file | role |
 |---|---|
-| `example/jal_symbol.c` | 12-line C source that triggers the defect |
-| `example/jal_symbol.o` | prebuilt object, so no cross toolchain is required |
-| `example/jal_symbol.o.s` | disassembly fed to `c2hdl` |
+| `example/jal_symbol.c` | minimal C source |
+| `example/jal_symbol.o` | prebuilt object |
+| `example/jal_symbol.o.s` | disassembly with two named-symbol calls |
+| `example/pqivf_vec_l2sq.o` | real-world prebuilt object |
+| `example/pqivf_vec_l2sq.o.s` | disassembly with two such calls |
 
-A real-world case from the IVF-PQ kernel:
-
-| file | role |
-|---|---|
-| `example/pqivf_vec_l2sq.o` | prebuilt object |
-| `example/pqivf_vec_l2sq.o.s` | disassembly containing 2 such calls |
-
-#### Minimal reproduction
-
-    ./c2hdl --no-opt -s example/jal_symbol.o.s -t rv32e \
-            -top target_fn -g -o out.v -tb out_tb.sv
-    iverilog -g2012 -s target_fn_tb -o sim.vvp out_tb.sv
-
-The disassembly contains:
-
-```
-  44:	fc5ff0ef          	jal	8 <mul_runtime>
-  48:	fb9ff0ef          	jal	0 <helper>
-```
-
-Current output (`--no-opt`):
-
-```verilog
-'h00000044 : begin pc <= <mul_runtime>; 8 <= pc + 4; end
-'h00000048 : begin pc <= <helper>;      0 <= pc + 4; end
-```
-
-iverilog then reports:
-
-```
-./out.v:79: syntax error
-./out.v:79: error: Malformed statement
-```
-
-In the optimised build (`--opt`, and likewise under `--axi`) the same
-instructions become:
-
-```verilog
-    mealy_state <= 0; 88 <= pc + 4;
-```
-
-#### What is wrong
-
-Three separate defects in one statement:
-
-1. `pc <= <mul_runtime>` — `<...>` is not a Verilog literal. The symbol name is
-   being emitted as if it were the target value.
-2. `8 <= pc + 4` — the return address is assigned to a bare number. It should go
-   to the link register (`ra`, or `a0`/`a1` depending on the `jal` form).
-3. `8` lacks a radix prefix. Even if the assignment target were correct, `8`
-   would need to be `'h8`.
-
-Defect 3 was fixed for the *direct branch* case by the previous commit; it
-survives here because symbol targets take a different code path.
-
-#### Expected behaviour
-
-For `jal 8 <mul_runtime>` the emitted statement should assign the resolved
-numeric target to the program counter / state register, and the return address to
-the link register:
-
-```verilog
-'h00000044 : begin pc <= 'h8; ra <= 'h48; end
-```
-
-`8` is the call target taken from the disassembly, and `48` is the instruction
-following the `jal` (`44 + 4`), which is the value the link register must hold. The numeric address `8` is already present in the disassembly line — it
-is the token immediately before `<mul_runtime>` — so no symbol resolution is
-actually required. The parser simply needs to read that number instead of the
-symbol text.
-
-#### Suggested fix location
-
-`parse_hex_address()` in `c2hdl.c` rejects `<mul_runtime>`, and the caller then
-falls into a branch that treats the symbol text as a value. Parsing should either:
-
-- accept the numeric address that precedes `<symbol>` in the objdump line, or
-- on parse failure, report a diagnostic naming the instruction rather than
-  emitting malformed HDL.
-
-#### Impact on the IVF-PQ example
-
-`example/pqivf.c` defines `__mulsi3` itself, so every build produces at least one
-such call. Five of the six exported entry points are affected:
-
-| entry point | `jal <symbol>` count | iverilog |
-|---|---|---|
-| `pq_hw_lut_lookup` | 0 | **PASS** |
-| `pq_hw_build_lut` | 4 | FAIL |
-| `pq_encode_residual` | 4 | FAIL |
-| `pq_hw_vec_l2sq` | 2 | FAIL |
-| `pq_hw_vec_normsq` | 2 | FAIL |
-| `pq_hw_ivf_assign` | 2 | FAIL |
-
-`pq_hw_lut_lookup` passes precisely because it makes no calls.
-
-#### What already works
-
-The previous commit fixed two issues, both confirmed here:
-
-- branch targets now carry an `'h` prefix (`pc <= 'h3A;`)
-- `--axi --opt` converts every entry point, including those with conditional
-  branches
-
-The AXI column in the table above reflects that. Only the symbol-target defect
-remains.
+Both native and AXI-optimized versions of `target_fn(5)` return the expected 21.
+The IVF-PQ reproduction also passes AXI simulation and synthesis checks.

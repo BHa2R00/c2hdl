@@ -255,10 +255,20 @@ static int parse_instruction_address(const char *line, const char **after, uint3
     return 1;
 }
 
+static int direct_control_op(const char *op)
+{
+    static const char *const names[] = {
+        "jal", "j", "b", "beqz", "bnez", "bltz", "bgez", "blez", "bgtz",
+        "beq", "bne", "blt", "bge", "ble", "bgt", "bltu", "bgeu", "bleu", "bgtu", NULL
+    };
+    return op_in(op, names);
+}
+
 static void normalize_args(Instruction *item, char *text)
 {
     char *p;
     char *token;
+    int preserve_control_tokens = direct_control_op(item->op);
     for (p = text; *p; ++p) {
         if (*p == ',' || *p == '(' || *p == ')')
             *p = ' ';
@@ -267,11 +277,12 @@ static void normalize_args(Instruction *item, char *text)
     token = strtok(text, " \t\r\n");
     while (token && item->argc < MAX_ARGS) {
         long long value;
-        if (token[0] == '#')
+        /* Objdump appends <symbol> annotations after the numeric operands. */
+        if (token[0] == '#' || token[0] == '<')
             break;
         if (streq(token, "fp"))
             token = (char *)"s0";
-        if (parse_integer(token, &value))
+        if (parse_integer(token, &value) && !preserve_control_tokens)
             (void)snprintf(item->arg[item->argc], ARG_CAP, "%lld", value);
         else
             copy_string(item->arg[item->argc], ARG_CAP, token);
@@ -368,14 +379,15 @@ static int parse_hex_address(const char *text, uint32_t *value)
 
 static void set_target(Instruction *item, const char *text)
 {
-    long long value;
-    uint32_t hex_value;
-    if (parse_integer(text, &value)) {
-        item->target = (uint32_t)value;
+    uint32_t value;
+    /* Objdump control-flow targets are hexadecimal even without a 0x prefix. */
+    if (parse_hex_address(text, &value)) {
+        item->target = value;
         item->has_target = 1;
-    } else if (parse_hex_address(text, &hex_value)) {
-        item->target = hex_value;
-        item->has_target = 1;
+    } else {
+        fprintf(stderr, "c2hdl: invalid direct target at %08X: %s %s\n",
+                item->pc, item->op, text);
+        exit(1);
     }
 }
 
