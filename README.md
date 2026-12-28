@@ -112,3 +112,32 @@ Supported targets are `rv32e`, `rv32em`, `rv32i`, `rv32im`, and `rv64i`. The
 signals. All eight C examples have been checked against the Lisp implementation
 with identical final memory and program output; the generated optimized modules
 also pass synthesis checks.
+
+### ASM-line assertions in generated testbenches
+
+Pass `-tb` together with `-o` to generate a self-contained SystemVerilog
+testbench with a simple RAM, timeout handling, and immediate assertions:
+
+<pre>
+./c2hdl -s example/fibonacci.o.s -t rv32e -top fibonacci \
+  -o fibonacci.v -tb fibonacci_tb.sv
+iverilog -g2012 -s fibonacci_tb -o fibonacci_tb.vvp fibonacci_tb.sv
+vvp fibonacci_tb.vvp
+</pre>
+
+The assertions stop at the first error and report the corresponding assembly
+line for an unknown `pc`, an out-of-range memory address, a request that changes
+while `ready=0`, or `valid` failing to clear after `ready`. Optimized
+superstates map back to their complete assembly block, while memory assertions
+identify the specific load or store within that block. The timeout assertion
+also reports the last active assembly block.
+
+Compile the testbench with `-DDEBUG_ASM` to print every entered state and its
+assembly text. Edit the generated initialization block when an example needs
+specific input data or memory-mapped peripherals.
+
+Waveform dumping is disabled by default. Compile with `-DFST` to write
+`<module>_tb.fst` through `$dumpfile/$dumpvars`, or with `-DFSDB` to write
+`<module>_tb.fsdb` through `$fsdbDumpfile/$fsdbDumpvars`. The two macros are
+independent; FSDB simulation requires a simulator with the corresponding FSDB
+PLI support.

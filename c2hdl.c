@@ -52,6 +52,7 @@ typedef struct {
 typedef struct {
     const char *input;
     const char *output;
+    const char *tb;
     const char *top;
     const char *cpu;
     const char *clk;
@@ -881,11 +882,225 @@ static void emit_program(FILE *out, const Config *cfg)
         fprintf(stderr, "c2hdl: %lu instructions, unoptimized Mealy FSM\n", (unsigned long)ins_count);
 }
 
+static void emit_sv_escaped(FILE *out, const char *text)
+{
+    const char *p;
+    for (p = text; *p; ++p) {
+        if (*p == '\\' || *p == '"')
+            fputc('\\', out);
+        fputc(*p, out);
+    }
+}
+
+static void emit_sv_asm_instruction(FILE *out, const Instruction *item)
+{
+    int i;
+    char number[16];
+    (void)snprintf(number, sizeof(number), "%08X", item->pc);
+    emit_sv_escaped(out, number);
+    emit_sv_escaped(out, ": ");
+    emit_sv_escaped(out, item->op);
+    for (i = 0; i < item->argc; ++i) {
+        emit_sv_escaped(out, " ");
+        emit_sv_escaped(out, item->arg[i]);
+    }
+}
+
+static void emit_tb_asm_functions(FILE *out, const Config *cfg, int pc_bits)
+{
+    size_t i;
+    fprintf(out, "function automatic string asm_line(input logic [%d:0] value);\n", pc_bits - 1);
+    fprintf(out, "  case(value)\n");
+    if (cfg->optimize) {
+        size_t first = 0;
+        while (first < ins_count) {
+            size_t last = next_group(first);
+            fprintf(out, "    'h%X: asm_line = \"", ins[first].pc);
+            for (i = first; i < last; ++i) {
+                if (i != first)
+                    emit_sv_escaped(out, "\\n");
+                emit_sv_asm_instruction(out, &ins[i]);
+            }
+            fprintf(out, "\";\n");
+            first = last;
+        }
+    } else {
+        for (i = 0; i < ins_count; ++i) {
+            fprintf(out, "    'h%X: asm_line = \"", ins[i].pc);
+            emit_sv_asm_instruction(out, &ins[i]);
+            fprintf(out, "\";\n");
+        }
+    }
+    fprintf(out, "    RA0: asm_line = \"return/idle sentinel\";\n");
+    fprintf(out, "    default: asm_line = \"unknown pc\";\n  endcase\nendfunction\n\n");
+
+    fprintf(out, "function automatic logic asm_known(input logic [%d:0] value);\n", pc_bits - 1);
+    fprintf(out, "  case(value)\n    RA0: asm_known = 1'b1;\n");
+    if (cfg->optimize) {
+        size_t first = 0;
+        while (first < ins_count) {
+            size_t last = next_group(first);
+            fprintf(out, "    'h%X: asm_known = 1'b1;\n", ins[first].pc);
+            first = last;
+        }
+    } else {
+        for (i = 0; i < ins_count; ++i)
+            fprintf(out, "    'h%X: asm_known = 1'b1;\n", ins[i].pc);
+    }
+    fprintf(out, "    default: asm_known = 1'b0;\n  endcase\nendfunction\n\n");
+
+    fprintf(out, "function automatic string asm_mem_line(input logic [%d:0] value);\n", pc_bits - 1);
+    fprintf(out, "  case(value)\n");
+    if (cfg->optimize) {
+        size_t first = 0;
+        while (first < ins_count) {
+            size_t last = next_group(first);
+            for (i = first; i < last; ++i)
+                if (ins[i].flags & INS_MEMORY) {
+                    fprintf(out, "    'h%X: asm_mem_line = \"", ins[first].pc);
+                    emit_sv_asm_instruction(out, &ins[i]);
+                    fprintf(out, "\";\n");
+                    break;
+                }
+            first = last;
+        }
+    } else {
+        for (i = 0; i < ins_count; ++i)
+            if (ins[i].flags & INS_MEMORY) {
+                fprintf(out, "    'h%X: asm_mem_line = \"", ins[i].pc);
+                emit_sv_asm_instruction(out, &ins[i]);
+                fprintf(out, "\";\n");
+            }
+    }
+    fprintf(out, "    default: asm_mem_line = asm_line(value);\n  endcase\nendfunction\n\n");
+}
+
+static const char *path_basename(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static void emit_testbench(const Config *cfg, int pc_bits)
+{
+    FILE *out = fopen(cfg->tb, "w");
+    uint32_t max_pc = max_instruction_pc();
+    int i;
+    if (!out) {
+        fprintf(stderr, "c2hdl: cannot create testbench %s\n", cfg->tb);
+        exit(1);
+    }
+    fprintf(out, "`timescale 1ns/1ps\n`include \"%s\"\n\n", path_basename(cfg->output));
+    fprintf(out, "module %s_tb;\n", cfg->top);
+    fprintf(out, "localparam PC_BITS = %d;\n", pc_bits);
+    fprintf(out, "localparam [PC_BITS-1:0] PC0 = 'h%X;\n", ins[0].pc);
+    fprintf(out, "localparam [PC_BITS-1:0] RA0 = 'h%X;\n", max_pc + 4);
+    fprintf(out, "localparam [31:0] MEM_BASE = 32'h1000;\n");
+    fprintf(out, "localparam integer MEM_WORDS = 1024;\n");
+    fprintf(out, "localparam integer MAX_CYCLES = 100000;\n\n");
+    fprintf(out, "reg clk = 0;\nalways #5 clk = ~clk;\n");
+    fprintf(out, "reg rstb = 0;\nreg setb = 0;\nwire idle;\n");
+    fprintf(out, "reg [PC_BITS-1:0] pc0;\nwire [PC_BITS-1:0] pc;\n");
+    fprintf(out, "wire [31:0] addr, wdata;\nwire [2:0] size;\nwire valid, write;\n");
+    fprintf(out, "reg [31:0] rdata = 0;\nreg ready = 0;\n");
+    for (i = 0; i < REG_COUNT; ++i)
+        if (reg_used[i])
+            fprintf(out, "reg [31:0] %s0;\n", reg_names[i]);
+    fprintf(out, "\n%s dut (\n", cfg->top);
+    fprintf(out, "  .clk(clk), .rstb(rstb), .setb(setb), .idle(idle),\n");
+    fprintf(out, "  .pc(pc), .pc0(pc0), .addr(addr), .size(size),\n");
+    fprintf(out, "  .valid(valid), .write(write), .wdata(wdata), .rdata(rdata), .ready(ready)");
+    for (i = 0; i < REG_COUNT; ++i)
+        if (reg_used[i])
+            fprintf(out, ",\n  .%s0(%s0)", reg_names[i], reg_names[i]);
+    fprintf(out, "\n);\n\n");
+
+    fprintf(out, "reg [31:0] mem [0:MEM_WORDS-1];\n");
+    fprintf(out, "wire [31:0] mem_index = (addr - MEM_BASE) >> 2;\n");
+    fprintf(out, "wire mem_in_range = (addr >= MEM_BASE) && (addr < MEM_BASE + MEM_WORDS*4);\n");
+    fprintf(out, "wire [31:0] mem_mask = (size == 2 ? 32'hffffffff : size == 1 ? 32'hffff : 32'hff) << (8*addr[1:0]);\n");
+    fprintf(out, "always @(posedge clk) begin\n");
+    fprintf(out, "  if (!rstb) begin ready <= 0; rdata <= 0; end\n");
+    fprintf(out, "  else begin\n");
+    fprintf(out, "    ready <= valid && mem_in_range;\n");
+    fprintf(out, "    if (valid && mem_in_range) begin\n");
+    fprintf(out, "      if (write) mem[mem_index] <= (mem[mem_index] & ~mem_mask) | ((wdata << (8*addr[1:0])) & mem_mask);\n");
+    fprintf(out, "      else rdata <= mem[mem_index] >> (8*addr[1:0]);\n");
+    fprintf(out, "    end\n  end\nend\n\n");
+
+    emit_tb_asm_functions(out, cfg, pc_bits);
+    fprintf(out, "reg monitor_valid = 0;\nreg monitor_ready = 0;\n");
+    fprintf(out, "reg [PC_BITS-1:0] monitor_pc = 0;\n");
+    fprintf(out, "reg [31:0] monitor_addr = 0;\nreg [31:0] monitor_wdata = 0;\n");
+    fprintf(out, "reg [2:0] monitor_size = 0;\nreg monitor_write = 0;\n");
+    fprintf(out, "reg [PC_BITS-1:0] printed_pc = {PC_BITS{1'bx}};\n\n");
+    fprintf(out, "always @(posedge clk) begin\n");
+    fprintf(out, "  if (!rstb || !setb) begin\n");
+    fprintf(out, "    monitor_valid <= 0;\n    monitor_ready <= 0;\n    printed_pc <= {PC_BITS{1'bx}};\n");
+    fprintf(out, "  end else begin\n");
+    fprintf(out, "    if (!idle) begin\n");
+    fprintf(out, "      assert (asm_known(pc)) else $fatal(1,\"No converted ASM line for pc=%%h\", pc);\n");
+    fprintf(out, "`ifdef DEBUG_ASM\n");
+    fprintf(out, "      if (pc != printed_pc) $display(\"ASM pc=%%h\\n%%s\", pc, asm_line(pc));\n");
+    fprintf(out, "`endif\n");
+    fprintf(out, "    end\n");
+    fprintf(out, "    if (valid) begin\n");
+    fprintf(out, "      assert (mem_in_range) else $fatal(1,\"ASM %%s: out-of-range address %%h\", asm_mem_line(pc), addr);\n");
+    fprintf(out, "    end\n");
+    fprintf(out, "    if (monitor_valid && !monitor_ready) begin\n");
+    fprintf(out, "      assert (valid && pc == monitor_pc && addr == monitor_addr && size == monitor_size && write == monitor_write && wdata == monitor_wdata)\n");
+    fprintf(out, "        else $fatal(1,\"ASM %%s: memory request changed while ready=0\", asm_mem_line(monitor_pc));\n");
+    fprintf(out, "    end\n");
+    fprintf(out, "    if (monitor_valid && monitor_ready) begin\n");
+    fprintf(out, "      assert (!valid) else $fatal(1,\"ASM %%s: valid did not clear after ready\", asm_mem_line(monitor_pc));\n");
+    fprintf(out, "    end\n");
+    fprintf(out, "    monitor_valid <= valid;\n    monitor_ready <= ready;\n    monitor_pc <= pc;\n");
+    fprintf(out, "    monitor_addr <= addr;\n    monitor_wdata <= wdata;\n    monitor_size <= size;\n    monitor_write <= write;\n");
+    fprintf(out, "    printed_pc <= pc;\n  end\nend\n\n");
+
+    fprintf(out, "integer cycles = 0;\ninteger init_index;\n");
+    fprintf(out, "always @(posedge clk) if (rstb && setb && !idle) cycles = cycles + 1;\n\n");
+    fprintf(out, "`ifdef FST\ninitial begin\n");
+    fprintf(out, "  $dumpfile(\"%s_tb.fst\");\n", cfg->top);
+    fprintf(out, "  $dumpvars(0, %s_tb);\n", cfg->top);
+    fprintf(out, "end\n`endif\n\n");
+    fprintf(out, "`ifdef FSDB\ninitial begin\n");
+    fprintf(out, "  $fsdbDumpfile(\"%s_tb.fsdb\");\n", cfg->top);
+    fprintf(out, "  $fsdbDumpvars(0, %s_tb);\n", cfg->top);
+    fprintf(out, "end\n`endif\n\n");
+    fprintf(out, "initial begin\n");
+    fprintf(out, "  for (init_index = 0; init_index < MEM_WORDS; init_index = init_index + 1) mem[init_index] = 0;\n");
+    fprintf(out, "  pc0 = PC0;\n");
+    for (i = 0; i < REG_COUNT; ++i) {
+        if (!reg_used[i])
+            continue;
+        if (i == 0)
+            fprintf(out, "  ra0 = RA0;\n");
+        else if (i == 1)
+            fprintf(out, "  sp0 = MEM_BASE + MEM_WORDS*4 - 4;\n");
+        else if (i == 23)
+            fprintf(out, "  a00 = MEM_BASE;\n");
+        else
+            fprintf(out, "  %s0 = 0;\n", reg_names[i]);
+    }
+    fprintf(out, "  #20 rstb = 1;\n  repeat (3) @(posedge clk);\n  setb = 1;\n");
+    fprintf(out, "  wait (idle === 1'b1);\n");
+    fprintf(out, "  $display(\"PASS: %%0d cycles\", cycles);\n  $finish;\nend\n\n");
+    fprintf(out, "initial begin\n  repeat (MAX_CYCLES) @(posedge clk);\n");
+    fprintf(out, "  assert (idle) else $fatal(1,\"Timeout at ASM:\\n%%s\", asm_line(pc));\n");
+    fprintf(out, "  $finish;\nend\nendmodule\n");
+    if (fclose(out) != 0) {
+        fprintf(stderr, "c2hdl: failed to close testbench %s\n", cfg->tb);
+        exit(1);
+    }
+}
+
 static void usage(FILE *out)
 {
     fprintf(out, "Usage: c2hdl -s file.o.s -t rv32e -o output.v -top module [options]\n");
     fprintf(out, "  -s FILE       RISC-V objdump -S input (required)\n");
     fprintf(out, "  -o FILE       Verilog output, default stdout\n");
+    fprintf(out, "  -tb FILE.sv   generate a testbench with ASM-line assertions\n");
     fprintf(out, "  -top NAME     module name, default c2hdl\n");
     fprintf(out, "  -t CPU        rv32e, rv32em, rv32i, rv32im, or rv64i\n");
     fprintf(out, "  --no-opt      one instruction per state for differential tests\n");
@@ -916,6 +1131,7 @@ int main(int argc, char **argv)
     int i;
     cfg.input = NULL;
     cfg.output = NULL;
+    cfg.tb = NULL;
     cfg.top = "c2hdl";
     cfg.cpu = "rv32e";
     cfg.clk = "clk";
@@ -931,6 +1147,8 @@ int main(int argc, char **argv)
             cfg.input = option_value(argc, argv, &i);
         else if (streq(argv[i], "-o"))
             cfg.output = option_value(argc, argv, &i);
+        else if (streq(argv[i], "-tb"))
+            cfg.tb = option_value(argc, argv, &i);
         else if (streq(argv[i], "-top"))
             cfg.top = option_value(argc, argv, &i);
         else if (streq(argv[i], "-t"))
@@ -964,6 +1182,10 @@ int main(int argc, char **argv)
         usage(stderr);
         return 2;
     }
+    if (cfg.tb && !cfg.output) {
+        fprintf(stderr, "c2hdl: -tb requires -o so the testbench can include the HDL file\n");
+        return 2;
+    }
     if (!streq(cfg.cpu, "rv32e") && !streq(cfg.cpu, "rv32em") &&
         !streq(cfg.cpu, "rv32i") && !streq(cfg.cpu, "rv32im") &&
         !streq(cfg.cpu, "rv64i")) {
@@ -990,6 +1212,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "c2hdl: failed to close %s\n", cfg.output);
         return 1;
     }
+    if (cfg.tb)
+        emit_testbench(&cfg, pc_width());
     if (unmapped_count)
         fprintf(stderr, "c2hdl: warning: %d instructions were emitted as NOP\n", unmapped_count);
     return 0;
