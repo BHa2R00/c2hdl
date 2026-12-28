@@ -219,20 +219,54 @@ diffing baseline against optimized logs. The optimized build legitimately
 finishes in fewer cycles, so wall-clock time is expected to differ and is not a
 semantic mismatch.
 
-### Regression table (measured against `example/pqivf.c`)
+### Regression table (re-measured against `example/pqivf.c`)
 
-The instruction and state counts below are retained from the upstream regression
-table. The AXI and simulation columns were rechecked after the fixes.
+Counts below were re-measured from the committed example. The AXI column now
+passes in both modes for every entry point, confirming the branch-target and
+`--axi --opt` fixes.
 
-| entry point | asm | states `--no-opt` | states `--opt` | `--axi --opt` | `--axi --no-opt` | iverilog |
-|---|---|---|---|---|---|---|
-| `pq_hw_lut_lookup` | 32 | 24 | 11 | ok | ok | **PASS** |
-| `pq_hw_build_lut` | 138 | 68 | 10 | ok | ok | **PASS** |
-| `pq_hw_encode_residual` | 133 | 64 | 10 | ok | ok | **PASS** |
-| `pq_hw_vec_l2sq` | 82 | 44 | 10 | ok | ok | **PASS** |
-| `pq_hw_vec_normsq` | 79 | 42 | 10 | ok | ok | **PASS** |
-| `pq_hw_ivf_assign` | 104 | 60 | 10 | ok | ok | **PASS** |
+| entry point | asm | states `--no-opt` | states `--opt` | `--axi --opt` | iverilog |
+|---|---|---|---|---|---|
+| `pq_hw_lut_lookup` | 32 | 24 | 11 | ok (11) | **PASS** |
+| `pq_hw_build_lut` | 138 | 68 | 78 | ok (78) | FAIL |
+| `pq_hw_encode_residual` | 133 | 64 | 74 | ok (74) | FAIL |
+| `pq_hw_vec_l2sq` | 82 | 44 | 42 | ok (42) | FAIL |
+| `pq_hw_vec_normsq` | 79 | 42 | 40 | ok (40) | FAIL |
+| `pq_hw_ivf_assign` | 104 | 60 | 52 | ok (52) | FAIL |
 
-All six exported entries now generate in both AXI modes and complete simulation.
-The `--opt` column remains the dense superstate count used for hardening
-comparisons.
+Five entry points still fail iverilog elaboration. See the next section.
+
+### Remaining defect: `jal` to a named symbol
+
+Calls whose target is printed as a symbol rather than a numeric address, e.g.
+
+```
+  34:	054000ef          	jal	88 <__mulsi3>
+ 130:	ed1ff0ef          	jal	0 <pqi_sq2>
+```
+
+are mis-compiled. The target fails hex parsing, and the emitted statement
+swaps the destination and the link-register assignment:
+
+```verilog
+'h00000034 : begin pc <= <__mulsi3>; 88 <= pc + 4; end
+```
+
+In the optimised build the same instruction becomes
+
+```verilog
+    mealy_state <= 0; 88 <= pc + 4;
+```
+
+Both forms are invalid Verilog: `<...>` is not a literal, `88` lacks a radix
+prefix, and the return-address assignment targets a bare number instead of the
+link register. This blocks elaboration for every function that calls
+`__mulsi3` or jumps to a local helper.
+
+Note this is a regression relative to the previous behaviour: the branch-target
+fix made numeric targets correct, but symbol targets now take a different,
+broken path.
+
+`example/pqivf.c` defines `__mulsi3` itself, so any build of it produces such a
+call. Workaround until fixed: ensure the callee is inlined, or pass the linker
+a flat address map so `objdump` prints numeric targets.
