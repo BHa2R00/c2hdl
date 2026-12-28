@@ -341,13 +341,52 @@ static void simple_body(Instruction *item, const char *fmt,
     item->body = body.s;
 }
 
+static int parse_hex_address(const char *text, uint32_t *value)
+{
+    const char *p = text;
+    char *end;
+    unsigned long parsed;
+    if (p[0] == '0' && p[1] == 'x')
+        p += 2;
+    if (!*p)
+        return 0;
+    while (is_hex((unsigned char)*p))
+        ++p;
+    if (*p)
+        return 0;
+    parsed = strtoul(text, &end, 0);
+    if (text[0] == '0' && text[1] == 'x') {
+        *value = (uint32_t)parsed;
+        return 1;
+    }
+    parsed = strtoul(text, &end, 16);
+    if (*end)
+        return 0;
+    *value = (uint32_t)parsed;
+    return 1;
+}
+
 static void set_target(Instruction *item, const char *text)
 {
     long long value;
+    uint32_t hex_value;
     if (parse_integer(text, &value)) {
         item->target = (uint32_t)value;
         item->has_target = 1;
+    } else if (parse_hex_address(text, &hex_value)) {
+        item->target = hex_value;
+        item->has_target = 1;
     }
+}
+
+static const char *target_literal(const Instruction *item, const char *fallback,
+                                  char buffer[32])
+{
+    if (item->has_target) {
+        (void)snprintf(buffer, 32, "'h%X", item->target);
+        return buffer;
+    }
+    return fallback;
 }
 
 static void translate_instruction(Instruction *item)
@@ -429,9 +468,10 @@ static void translate_instruction(Instruction *item)
         } else if (streq(op, "jal")) {
             const char *rd = item->argc >= 2 ? a0 : "ra";
             const char *target = item->argc >= 2 ? a1 : a0;
+            char literal[32];
             item->flags |= INS_CONTROL | INS_LINK;
             set_target(item, target);
-            simple_body(item, "pc <= %s;", target, "", "");
+            simple_body(item, "pc <= %s;", target_literal(item, target, literal), "", "");
             {
                 StrBuf link;
                 sb_init(&link);
@@ -440,9 +480,10 @@ static void translate_instruction(Instruction *item)
                 item->body = link.s;
             }
         } else if (streq(op, "j") || streq(op, "b")) {
+            char literal[32];
             item->flags |= INS_CONTROL;
             set_target(item, a0);
-            simple_body(item, "pc <= %s;", a0, "", "");
+            simple_body(item, "pc <= %s;", target_literal(item, a0, literal), "", "");
         } else if (streq(op, "jalr")) {
             const char *rd = item->argc >= 3 ? a0 : a1;
             const char *of = item->argc >= 3 ? a1 : a0;
@@ -460,30 +501,36 @@ static void translate_instruction(Instruction *item)
         } else {
             for (i = 0; br1_names[i]; ++i) {
                 if (streq(op, br1_names[i])) {
+                    char literal[32];
                     item->flags |= INS_CONTROL;
                     set_target(item, a1);
                     sb_init(&b);
-                    sb_printf(&b, "if($signed(%s)%s) pc <= %s;", a0, br1_ops[i], a1);
+                    sb_printf(&b, "if($signed(%s)%s) pc <= %s;", a0, br1_ops[i],
+                              target_literal(item, a1, literal));
                     item->body = b.s;
                     return;
                 }
             }
             for (i = 0; br2_names[i]; ++i) {
                 if (streq(op, br2_names[i])) {
+                    char literal[32];
                     item->flags |= INS_CONTROL;
                     set_target(item, a2);
                     sb_init(&b);
-                    sb_printf(&b, "if($signed(%s) %s $signed(%s)) pc <= %s;", a0, br2_ops[i], a1, a2);
+                    sb_printf(&b, "if($signed(%s) %s $signed(%s)) pc <= %s;", a0, br2_ops[i], a1,
+                              target_literal(item, a2, literal));
                     item->body = b.s;
                     return;
                 }
             }
             for (i = 0; br3_names[i]; ++i) {
                 if (streq(op, br3_names[i])) {
+                    char literal[32];
                     item->flags |= INS_CONTROL;
                     set_target(item, a2);
                     sb_init(&b);
-                    sb_printf(&b, "if($unsigned(%s) %s $unsigned(%s)) pc <= %s;", a0, br3_ops[i], a1, a2);
+                    sb_printf(&b, "if($unsigned(%s) %s $unsigned(%s)) pc <= %s;", a0, br3_ops[i], a1,
+                              target_literal(item, a2, literal));
                     item->body = b.s;
                     return;
                 }
@@ -1333,7 +1380,7 @@ static void emit_testbench(const Config *cfg, int pc_bits)
     fprintf(out, "      assert (mem_in_range) else $fatal(1,\"ASM %%s: out-of-range address %%h\", asm_mem_line(pc), addr);\n");
     fprintf(out, "    end\n");
     fprintf(out, "    if (monitor_valid && !monitor_ready) begin\n");
-    fprintf(out, "      assert (valid && pc == monitor_pc && addr == monitor_addr && size == monitor_size && write == monitor_write && wdata == monitor_wdata)\n");
+    fprintf(out, "      assert (valid && pc === monitor_pc && addr === monitor_addr && size === monitor_size && write === monitor_write && wdata === monitor_wdata)\n");
     fprintf(out, "        else $fatal(1,\"ASM %%s: memory request changed while ready=0\", asm_mem_line(monitor_pc));\n");
     fprintf(out, "    end\n");
     fprintf(out, "    if (monitor_valid && monitor_ready) begin\n");

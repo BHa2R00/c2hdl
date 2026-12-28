@@ -175,52 +175,29 @@ Waveform dumping is disabled by default. Compile with `-DFST` to write
 independent; FSDB simulation requires a simulator with the corresponding FSDB
 PLI support.
 
-## Known issues observed while hardening an IVF-PQ kernel
+## Resolved hardening issues in IVF-PQ conversion
 
 These were found while converting the inference kernels of a pure-C89 IVF-PQ
 vector-search implementation (`example/pqivf.c`) into Mealy FSMs. Each item was
 reproduced on `rv32e` / `ilp32e` with `-Os`.
 
-### 1. Branch targets are emitted without a radix prefix
+### 1. Fixed: branch targets without a radix prefix
 
-Conditional branches emit a bare hexadecimal literal as the program counter
-value:
+Objdump can print targets such as `2c` without a `0x` prefix. The C converter
+previously copied that text into Verilog, producing the invalid statement
+`pc <= 2c`. It now recognizes both decimal and unprefixed hexadecimal targets
+and always emits an explicit literal such as `pc <= 'h2C`. This fixes native,
+`--no-opt`, and optimized output.
 
-```verilog
-'h00000058 : begin if($signed(a1) != $signed(a4)) pc <= 2c; end
-```
+### 2. Fixed: `--axi --opt` rejected conditional branches
 
-`2c` is not a valid Verilog literal — it needs an `'h` prefix (or a sized form
-such as `8'h2C`). Icarus Verilog rejects it during elaboration:
+The same target-parsing problem made direct branches look like unsupported
+indirect control flow. With hexadecimal target recognition fixed, conditional
+branches map to dense states correctly in `--axi --opt`. The generated testbench
+also uses case equality (`===`) when checking request stability so unknown,
+unused load `wdata` bits do not cause false assertion failures.
 
-```
-./fn.v:100: syntax error
-./fn.v:100: error: Malformed statement
-```
-
-This is **not** specific to `--axi`: the same statement appears in plain
-`--no-opt` output, so it blocks iverilog simulation for any function whose
-branches are not statically resolvable.
-
-Affected example: `example/pqivf.c`. Five of the six exported entry points
-emit such statements (`pq_hw_vec_l2sq`, `pq_hw_vec_normsq`, `pq_hw_ivf_assign`,
-`pq_hw_build_lut`, `pq_hw_encode_residual`); only `pq_hw_lut_lookup` is free of
-conditional branches and therefore converts cleanly.
-
-### 2. `--axi --opt` rejects conditional branches
-
-Combining the AXI4-Lite master with the superstate optimizer aborts on functions
-that contain conditional branches:
-
-```
-c2hdl: internal error: unsupported dynamic control instruction
-```
-
-`--axi --no-opt` handles the same input correctly, so the failure is specific to
-the superstate path rather than to the AXI adapter. Reproduced with
-`example/pqivf.c` and with `example/binarysearch.c`.
-
-### 3. `static` kernels are dropped before disassembly
+### 3. Expected linker behavior: `static` kernels need an exported entry
 
 `-Wl,--gc-sections` removes `static` functions that no global symbol references,
 so `objdump` output is empty and FSM conversion has nothing to work from. This
@@ -229,38 +206,33 @@ inference kernels `static`, so it ships a set of thin global wrappers
 (`pq_hw_*`) purely to provide `-u` entry points, matching the convention used by
 the other examples (`binarysearch`, `push_a`).
 
-### Workaround used for the measurements
+### Resolution and regression
 
-Issue 1 and issue 2 were worked around by measuring state counts statically
-(from the generated Verilog `case` labels) rather than end-to-end through
-simulation. Only `pq_hw_lut_lookup`, which has no conditional branch, completed
-a full `--axi --opt` build plus iverilog simulation.
+All 406 instructions in the linked IVF-PQ inference image now convert in both
+native `--no-opt` and `--axi --opt` modes. All six exported `pq_hw_*` entries
+complete AXI simulation successfully, and the AXI design passes synthesis checks.
+`binarysearch` also completes `--axi --opt` simulation. The legacy examples still
+generate and compile in both modes, and ASan/UBSan checks pass for every input.
 
-`test-mealyopt.sh` was also adjusted to strip the `$finish called at <time>`
-timestamp before diffing baseline against optimised logs. The optimised build
-legitimately finishes in fewer cycles, so wall-clock time is expected to differ;
-treating it as a semantic difference produced a false failure.
+`test-mealyopt.sh` strips the `$finish called at <time>` timestamp before
+diffing baseline against optimized logs. The optimized build legitimately
+finishes in fewer cycles, so wall-clock time is expected to differ and is not a
+semantic mismatch.
 
 ### Regression table (measured against `example/pqivf.c`)
 
-Re-verified after the example was committed. Numbers come from the committed
-source rather than a hand-extracted translation unit, so the compiler is free to
-optimise across functions.
+The instruction and state counts below are retained from the upstream regression
+table. The AXI and simulation columns were rechecked after the fixes.
 
 | entry point | asm | states `--no-opt` | states `--opt` | `--axi --opt` | `--axi --no-opt` | iverilog |
 |---|---|---|---|---|---|---|
 | `pq_hw_lut_lookup` | 32 | 24 | 11 | ok | ok | **PASS** |
-| `pq_hw_build_lut` | 138 | 68 | 10 | issue 2 | ok | issue 1 |
-| `pq_hw_encode_residual` | 133 | 64 | 10 | issue 2 | ok | issue 1 |
-| `pq_hw_vec_l2sq` | 82 | 44 | 10 | issue 2 | ok | issue 1 |
-| `pq_hw_vec_normsq` | 79 | 42 | 10 | issue 2 | ok | issue 1 |
-| `pq_hw_ivf_assign` | 104 | 60 | 10 | issue 2 | ok | issue 1 |
+| `pq_hw_build_lut` | 138 | 68 | 10 | ok | ok | **PASS** |
+| `pq_hw_encode_residual` | 133 | 64 | 10 | ok | ok | **PASS** |
+| `pq_hw_vec_l2sq` | 82 | 44 | 10 | ok | ok | **PASS** |
+| `pq_hw_vec_normsq` | 79 | 42 | 10 | ok | ok | **PASS** |
+| `pq_hw_ivf_assign` | 104 | 60 | 10 | ok | ok | **PASS** |
 
-Notes on reading this table:
-
-- `--axi --opt` fails for every function containing a conditional branch
-  (issue 2); it succeeds only for `pq_hw_lut_lookup`.
-- The `--opt` column is the dense superstate count and is the useful figure for
-  hardening: it is roughly a 4x to 7x reduction over `--no-opt`.
-- The iverilog column reflects issue 1. It is reported separately from the AXI
-  result because the two defects are independent.
+All six exported entries now generate in both AXI modes and complete simulation.
+The `--opt` column remains the dense superstate count used for hardening
+comparisons.
