@@ -202,9 +202,10 @@ This is **not** specific to `--axi`: the same statement appears in plain
 `--no-opt` output, so it blocks iverilog simulation for any function whose
 branches are not statically resolvable.
 
-Affected example: `example/pqivf.c`, kernels `pq_hw_vec_l2sq`,
-`pq_hw_vec_normsq`, `pq_hw_ivf_assign`, `pq_hw_build_lut`,
-`pq_hw_encode_residual` (5 of the 6 exported entry points).
+Affected example: `example/pqivf.c`. Five of the six exported entry points
+emit such statements (`pq_hw_vec_l2sq`, `pq_hw_vec_normsq`, `pq_hw_ivf_assign`,
+`pq_hw_build_lut`, `pq_hw_encode_residual`); only `pq_hw_lut_lookup` is free of
+conditional branches and therefore converts cleanly.
 
 ### 2. `--axi --opt` rejects conditional branches
 
@@ -239,3 +240,27 @@ a full `--axi --opt` build plus iverilog simulation.
 timestamp before diffing baseline against optimised logs. The optimised build
 legitimately finishes in fewer cycles, so wall-clock time is expected to differ;
 treating it as a semantic difference produced a false failure.
+
+### Regression table (measured against `example/pqivf.c`)
+
+Re-verified after the example was committed. Numbers come from the committed
+source rather than a hand-extracted translation unit, so the compiler is free to
+optimise across functions.
+
+| entry point | asm | states `--no-opt` | states `--opt` | `--axi --opt` | `--axi --no-opt` | iverilog |
+|---|---|---|---|---|---|---|
+| `pq_hw_lut_lookup` | 32 | 24 | 11 | ok | ok | **PASS** |
+| `pq_hw_build_lut` | 138 | 68 | 10 | issue 2 | ok | issue 1 |
+| `pq_hw_encode_residual` | 133 | 64 | 10 | issue 2 | ok | issue 1 |
+| `pq_hw_vec_l2sq` | 82 | 44 | 10 | issue 2 | ok | issue 1 |
+| `pq_hw_vec_normsq` | 79 | 42 | 10 | issue 2 | ok | issue 1 |
+| `pq_hw_ivf_assign` | 104 | 60 | 10 | issue 2 | ok | issue 1 |
+
+Notes on reading this table:
+
+- `--axi --opt` fails for every function containing a conditional branch
+  (issue 2); it succeeds only for `pq_hw_lut_lookup`.
+- The `--opt` column is the dense superstate count and is the useful figure for
+  hardening: it is roughly a 4x to 7x reduction over `--no-opt`.
+- The iverilog column reflects issue 1. It is reported separately from the AXI
+  result because the two defects are independent.
