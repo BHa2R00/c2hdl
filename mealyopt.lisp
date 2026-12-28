@@ -1,3 +1,4 @@
+;;;; DEPRECATED: retained for backup/reference. Use c2hdl.c for new development.
 ;;;; mealyopt.lisp -- basic-block superstate optimizer for asm2hdl.lisp output
 ;;;;
 ;;;; The input FSM spends one state on every assembly instruction.  This pass

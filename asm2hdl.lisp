@@ -1,3 +1,4 @@
+;;;; DEPRECATED: retained for backup/reference. Use c2hdl.c for new development.
 (require "asdf")
 (require "cl-ppcre")
 (defun pscan (e s) (cl-ppcre:scan-to-strings e s))

@@ -1,4 +1,5 @@
 #!/bin/bash
+# DEPRECATED: backup shell/Lisp flow. Use c2hdl.c for the current C route.
 ARCH=rv32e
 MABI=ilp32e
 CC=riscv32-linux-gnu-gcc

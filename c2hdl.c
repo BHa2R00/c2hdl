@@ -62,6 +62,7 @@ typedef struct {
     const char *pc;
     int debug;
     int optimize;
+    int axi;
 } Config;
 
 static Instruction *ins;
@@ -746,13 +747,92 @@ static void emit_declared_registers(FILE *out)
     fprintf(out, ";\n");
 }
 
+static void emit_axi_port_list(FILE *out)
+{
+    fprintf(out, ", ram_awaddr, ram_awvalid, ram_awready");
+    fprintf(out, ", ram_wdata, ram_wstrb, ram_wvalid, ram_wready");
+    fprintf(out, ", ram_bresp, ram_bvalid, ram_bready");
+    fprintf(out, ", ram_araddr, ram_arvalid, ram_arready");
+    fprintf(out, ", ram_rdata, ram_rresp, ram_rvalid, ram_rready");
+}
+
+static void emit_axi_port_declarations(FILE *out)
+{
+    fprintf(out, "output wire [%d:0] ram_awaddr, ram_araddr;\n", msb);
+    fprintf(out, "output wire ram_awvalid, ram_wvalid, ram_bready, ram_arvalid, ram_rready;\n");
+    fprintf(out, "input ram_awready, ram_wready, ram_bvalid, ram_arready, ram_rvalid;\n");
+    fprintf(out, "output wire [31:0] ram_wdata;\noutput wire [3:0] ram_wstrb;\n");
+    fprintf(out, "input [31:0] ram_rdata;\ninput [1:0] ram_bresp, ram_rresp;\n");
+}
+
+static void emit_axi_adapter_instance(FILE *out, const Config *cfg)
+{
+    fprintf(out, "%s_axi_lite_master u_axi_lite_master (\n", cfg->top);
+    fprintf(out, "  .clk(%s), .rstb(%s),\n", cfg->clk, cfg->rstb);
+    fprintf(out, "  .native_valid(valid), .native_write(write), .native_addr(addr), .native_size(size), .native_wdata(wdata),\n");
+    fprintf(out, "  .native_rdata(rdata), .native_ready(ready),\n");
+    fprintf(out, "  .ram_awaddr(ram_awaddr), .ram_awvalid(ram_awvalid), .ram_awready(ram_awready),\n");
+    fprintf(out, "  .ram_wdata(ram_wdata), .ram_wstrb(ram_wstrb), .ram_wvalid(ram_wvalid), .ram_wready(ram_wready),\n");
+    fprintf(out, "  .ram_bresp(ram_bresp), .ram_bvalid(ram_bvalid), .ram_bready(ram_bready),\n");
+    fprintf(out, "  .ram_araddr(ram_araddr), .ram_arvalid(ram_arvalid), .ram_arready(ram_arready),\n");
+    fprintf(out, "  .ram_rdata(ram_rdata), .ram_rresp(ram_rresp), .ram_rvalid(ram_rvalid), .ram_rready(ram_rready)\n);\n");
+}
+
+static void emit_axi_adapter_module(FILE *out, const Config *cfg)
+{
+    fprintf(out, "\nmodule %s_axi_lite_master (\n", cfg->top);
+    fprintf(out, "  input clk, input rstb,\n");
+    fprintf(out, "  input native_valid, input native_write, input [%d:0] native_addr,\n", msb);
+    fprintf(out, "  input [2:0] native_size, input [%d:0] native_wdata,\n", msb);
+    fprintf(out, "  output reg [%d:0] native_rdata, output reg native_ready,\n", msb);
+    fprintf(out, "  output reg [%d:0] ram_awaddr, output reg ram_awvalid, input ram_awready,\n", msb);
+    fprintf(out, "  output reg [31:0] ram_wdata, output reg [3:0] ram_wstrb,\n");
+    fprintf(out, "  output reg ram_wvalid, input ram_wready,\n");
+    fprintf(out, "  input [1:0] ram_bresp, input ram_bvalid, output reg ram_bready,\n");
+    fprintf(out, "  output reg [%d:0] ram_araddr, output reg ram_arvalid, input ram_arready,\n", msb);
+    fprintf(out, "  input [31:0] ram_rdata, input [1:0] ram_rresp, input ram_rvalid, output reg ram_rready\n);\n");
+    fprintf(out, "reg busy, write_pending, wait_drop, aw_sent, w_sent;\nreg [1:0] offset;\n");
+    fprintf(out, "always @(negedge rstb or posedge clk) begin\n");
+    fprintf(out, "  if (!rstb) begin\n");
+    fprintf(out, "    busy <= 0; write_pending <= 0; wait_drop <= 0; aw_sent <= 0; w_sent <= 0; offset <= 0;\n");
+    fprintf(out, "    ram_awvalid <= 0; ram_wvalid <= 0; ram_bready <= 0; ram_arvalid <= 0; ram_rready <= 0;\n");
+    fprintf(out, "    native_ready <= 0; native_rdata <= 0; ram_awaddr <= 0; ram_araddr <= 0; ram_wdata <= 0; ram_wstrb <= 0;\n");
+    fprintf(out, "  end else begin\n");
+    fprintf(out, "    native_ready <= 0;\n");
+    fprintf(out, "    if (!busy) begin\n");
+    fprintf(out, "      if (wait_drop) begin if (!native_valid) wait_drop <= 0; end\n");
+    fprintf(out, "      else if (native_valid) begin\n");
+    fprintf(out, "        busy <= 1; write_pending <= native_write; offset <= native_addr[1:0];\n");
+    fprintf(out, "        if (native_write) begin\n");
+    fprintf(out, "          ram_awaddr <= {native_addr[%d:2],2'b00}; ram_wdata <= native_wdata[31:0] << (8*native_addr[1:0]);\n", msb);
+    fprintf(out, "          ram_wstrb <= (native_size == 2 ? 4'b1111 : native_size == 1 ? 4'b0011 : 4'b0001) << native_addr[1:0];\n");
+    fprintf(out, "          ram_awvalid <= 1; ram_wvalid <= 1; ram_bready <= 0; aw_sent <= 0; w_sent <= 0;\n");
+    fprintf(out, "        end else begin\n");
+    fprintf(out, "          ram_araddr <= {native_addr[%d:2],2'b00}; ram_arvalid <= 1; ram_rready <= 0;\n", msb);
+    fprintf(out, "        end\n      end\n");
+    fprintf(out, "    end else if (write_pending) begin\n");
+    fprintf(out, "      if (ram_awvalid && ram_awready) begin ram_awvalid <= 0; aw_sent <= 1; end\n");
+    fprintf(out, "      if (ram_wvalid && ram_wready) begin ram_wvalid <= 0; w_sent <= 1; end\n");
+    fprintf(out, "      if ((aw_sent || (ram_awvalid && ram_awready)) && (w_sent || (ram_wvalid && ram_wready))) ram_bready <= 1;\n");
+    fprintf(out, "      if (ram_bvalid && ram_bready) begin ram_bready <= 0; busy <= 0; wait_drop <= 1; native_ready <= 1; end\n");
+    fprintf(out, "    end else begin\n");
+    fprintf(out, "      if (ram_arvalid && ram_arready) begin ram_arvalid <= 0; ram_rready <= 1; end\n");
+    fprintf(out, "      if (ram_rvalid && ram_rready) begin native_rdata <= ram_rdata >> (8*offset); ram_rready <= 0; busy <= 0; wait_drop <= 1; native_ready <= 1; end\n");
+    fprintf(out, "    end\n  end\nend\nendmodule\n");
+    (void)cfg;
+}
+
 static void emit_header(FILE *out, const Config *cfg, int pc_bits)
 {
     uint32_t max_pc = max_instruction_pc();
     int i;
     int first = 1;
-    fprintf(out, "module %s (%s, %s, %s, %s, %s, %s0, addr, size, valid, write, wdata, rdata, ready",
+    fprintf(out, "module %s (%s, %s, %s, %s, %s, %s0",
             cfg->top, cfg->clk, cfg->rstb, cfg->setb, cfg->idle, cfg->pc, cfg->pc);
+    if (cfg->axi)
+        emit_axi_port_list(out);
+    else
+        fprintf(out, ", addr, size, valid, write, wdata, rdata, ready");
     emit_register_ports(out, 1);
     fprintf(out, ");\n");
     fprintf(out, "input %s, %s;\n", cfg->clk, cfg->rstb);
@@ -761,12 +841,18 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, cfg->optimize ? "output wire [%d:0] %s;\n" : "output reg [%d:0] %s;\n",
             pc_bits - 1, cfg->pc);
     fprintf(out, "input [%d:0] %s0;\n", pc_bits - 1, cfg->pc);
-    fprintf(out, "output reg [%d:0] addr;\n", msb);
-    fprintf(out, "output reg [2:0] size;\n");
-    fprintf(out, "output reg valid, write;\n");
-    fprintf(out, "output reg [%d:0] wdata;\n", msb);
-    fprintf(out, "input [%d:0] rdata;\n", msb);
-    fprintf(out, "input ready;\n");
+    if (cfg->axi) {
+        fprintf(out, "reg [%d:0] addr;\nreg [2:0] size;\nreg valid, write;\n", msb);
+        fprintf(out, "reg [%d:0] wdata;\nwire [%d:0] rdata;\nwire ready;\n", msb, msb);
+        emit_axi_port_declarations(out);
+    } else {
+        fprintf(out, "output reg [%d:0] addr;\n", msb);
+        fprintf(out, "output reg [2:0] size;\n");
+        fprintf(out, "output reg valid, write;\n");
+        fprintf(out, "output reg [%d:0] wdata;\n", msb);
+        fprintf(out, "input [%d:0] rdata;\n", msb);
+        fprintf(out, "input ready;\n");
+    }
     fprintf(out, "input [%d:0] ", msb);
     for (i = 0; i < REG_COUNT; ++i) {
         if (reg_used[i]) {
@@ -815,7 +901,12 @@ static void emit_footer(FILE *out, const Config *cfg)
         fprintf(out, "        default : mealy_state <= mealy_state;\n");
     else
         fprintf(out, "        default : %s <= %s;\n", cfg->pc, cfg->pc);
-    fprintf(out, "      endcase\n    end\n  end\nend\nendmodule\n");
+    fprintf(out, "      endcase\n    end\n  end\nend\n");
+    if (cfg->axi)
+        emit_axi_adapter_instance(out, cfg);
+    fprintf(out, "endmodule\n");
+    if (cfg->axi)
+        emit_axi_adapter_module(out, cfg);
 }
 
 static void emit_body(FILE *out, const char *body, int blocking)
@@ -1130,6 +1221,28 @@ static const char *path_basename(const char *path)
     return slash ? slash + 1 : path;
 }
 
+static void emit_tb_axi_slave(FILE *out)
+{
+    fprintf(out, "wire axi_write_fire = ram_awvalid && ram_wvalid && ram_awready && ram_wready;\n");
+    fprintf(out, "wire [31:0] axi_write_index = (ram_awaddr - MEM_BASE) >> 2;\n");
+    fprintf(out, "wire [31:0] axi_read_index = (ram_araddr - MEM_BASE) >> 2;\n");
+    fprintf(out, "integer axi_lane;\n");
+    fprintf(out, "always @(posedge clk) begin\n");
+    fprintf(out, "  if (!rstb) begin\n");
+    fprintf(out, "    ram_awready <= 1; ram_wready <= 1; ram_arready <= 1;\n");
+    fprintf(out, "    ram_bvalid <= 0; ram_rvalid <= 0; ram_bresp <= 0; ram_rresp <= 0; ram_rdata <= 0;\n");
+    fprintf(out, "  end else begin\n");
+    fprintf(out, "    if (ram_bvalid && ram_bready) begin ram_bvalid <= 0; ram_awready <= 1; ram_wready <= 1; end\n");
+    fprintf(out, "    if (axi_write_fire) begin\n");
+    fprintf(out, "      for (axi_lane = 0; axi_lane < 4; axi_lane = axi_lane + 1)\n");
+    fprintf(out, "        if (ram_wstrb[axi_lane]) mem[axi_write_index][8*axi_lane +: 8] <= ram_wdata[8*axi_lane +: 8];\n");
+    fprintf(out, "      ram_bvalid <= 1; ram_bresp <= 0; ram_awready <= 0; ram_wready <= 0;\n");
+    fprintf(out, "    end\n");
+    fprintf(out, "    if (ram_rvalid && ram_rready) begin ram_rvalid <= 0; ram_arready <= 1; end\n");
+    fprintf(out, "    if (ram_arvalid && ram_arready) begin ram_rdata <= mem[axi_read_index]; ram_rresp <= 0; ram_rvalid <= 1; ram_arready <= 0; end\n");
+    fprintf(out, "  end\nend\n\n");
+}
+
 static void emit_testbench(const Config *cfg, int pc_bits)
 {
     FILE *out = fopen(cfg->tb, "w");
@@ -1150,32 +1263,55 @@ static void emit_testbench(const Config *cfg, int pc_bits)
     fprintf(out, "reg clk = 0;\nalways #5 clk = ~clk;\n");
     fprintf(out, "reg rstb = 0;\nreg setb = 0;\nwire idle;\n");
     fprintf(out, "reg [PC_BITS-1:0] pc0;\nwire [PC_BITS-1:0] pc;\n");
-    fprintf(out, "wire [31:0] addr, wdata;\nwire [2:0] size;\nwire valid, write;\n");
-    fprintf(out, "reg [31:0] rdata = 0;\nreg ready = 0;\n");
+    if (cfg->axi) {
+        fprintf(out, "wire [31:0] addr = dut.addr, wdata = dut.wdata, rdata = dut.rdata;\n");
+        fprintf(out, "wire [2:0] size = dut.size;\nwire valid = dut.valid, write = dut.write, ready = dut.ready;\n");
+        fprintf(out, "wire [31:0] ram_awaddr, ram_araddr, ram_wdata;\nwire [3:0] ram_wstrb;\n");
+        fprintf(out, "wire ram_awvalid, ram_wvalid, ram_bready, ram_arvalid, ram_rready;\n");
+        fprintf(out, "reg ram_awready = 1, ram_wready = 1, ram_arready = 1;\n");
+        fprintf(out, "reg ram_bvalid = 0, ram_rvalid = 0;\nreg [1:0] ram_bresp = 0, ram_rresp = 0;\n");
+        fprintf(out, "reg [31:0] ram_rdata = 0;\n");
+    } else {
+        fprintf(out, "wire [31:0] addr, wdata;\nwire [2:0] size;\nwire valid, write;\n");
+        fprintf(out, "reg [31:0] rdata = 0;\nreg ready = 0;\n");
+    }
     for (i = 0; i < REG_COUNT; ++i)
         if (reg_used[i])
             fprintf(out, "reg [31:0] %s0;\n", reg_names[i]);
     fprintf(out, "\n%s dut (\n", cfg->top);
     fprintf(out, "  .clk(clk), .rstb(rstb), .setb(setb), .idle(idle),\n");
-    fprintf(out, "  .pc(pc), .pc0(pc0), .addr(addr), .size(size),\n");
-    fprintf(out, "  .valid(valid), .write(write), .wdata(wdata), .rdata(rdata), .ready(ready)");
+    fprintf(out, "  .pc(pc), .pc0(pc0)");
+    if (cfg->axi) {
+        fprintf(out, ",\n  .ram_awaddr(ram_awaddr), .ram_awvalid(ram_awvalid), .ram_awready(ram_awready),\n");
+        fprintf(out, "  .ram_wdata(ram_wdata), .ram_wstrb(ram_wstrb), .ram_wvalid(ram_wvalid), .ram_wready(ram_wready),\n");
+        fprintf(out, "  .ram_bresp(ram_bresp), .ram_bvalid(ram_bvalid), .ram_bready(ram_bready),\n");
+        fprintf(out, "  .ram_araddr(ram_araddr), .ram_arvalid(ram_arvalid), .ram_arready(ram_arready),\n");
+        fprintf(out, "  .ram_rdata(ram_rdata), .ram_rresp(ram_rresp), .ram_rvalid(ram_rvalid), .ram_rready(ram_rready)");
+    } else {
+        fprintf(out, ", .addr(addr), .size(size),\n");
+        fprintf(out, "  .valid(valid), .write(write), .wdata(wdata), .rdata(rdata), .ready(ready)");
+    }
     for (i = 0; i < REG_COUNT; ++i)
         if (reg_used[i])
             fprintf(out, ",\n  .%s0(%s0)", reg_names[i], reg_names[i]);
     fprintf(out, "\n);\n\n");
 
     fprintf(out, "reg [31:0] mem [0:MEM_WORDS-1];\n");
-    fprintf(out, "wire [31:0] mem_index = (addr - MEM_BASE) >> 2;\n");
     fprintf(out, "wire mem_in_range = (addr >= MEM_BASE) && (addr < MEM_BASE + MEM_WORDS*4);\n");
-    fprintf(out, "wire [31:0] mem_mask = (size == 2 ? 32'hffffffff : size == 1 ? 32'hffff : 32'hff) << (8*addr[1:0]);\n");
-    fprintf(out, "always @(posedge clk) begin\n");
-    fprintf(out, "  if (!rstb) begin ready <= 0; rdata <= 0; end\n");
-    fprintf(out, "  else begin\n");
-    fprintf(out, "    ready <= valid && mem_in_range;\n");
-    fprintf(out, "    if (valid && mem_in_range) begin\n");
-    fprintf(out, "      if (write) mem[mem_index] <= (mem[mem_index] & ~mem_mask) | ((wdata << (8*addr[1:0])) & mem_mask);\n");
-    fprintf(out, "      else rdata <= mem[mem_index] >> (8*addr[1:0]);\n");
-    fprintf(out, "    end\n  end\nend\n\n");
+    if (cfg->axi) {
+        emit_tb_axi_slave(out);
+    } else {
+        fprintf(out, "wire [31:0] mem_index = (addr - MEM_BASE) >> 2;\n");
+        fprintf(out, "wire [31:0] mem_mask = (size == 2 ? 32'hffffffff : size == 1 ? 32'hffff : 32'hff) << (8*addr[1:0]);\n");
+        fprintf(out, "always @(posedge clk) begin\n");
+        fprintf(out, "  if (!rstb) begin ready <= 0; rdata <= 0; end\n");
+        fprintf(out, "  else begin\n");
+        fprintf(out, "    ready <= valid && mem_in_range;\n");
+        fprintf(out, "    if (valid && mem_in_range) begin\n");
+        fprintf(out, "      if (write) mem[mem_index] <= (mem[mem_index] & ~mem_mask) | ((wdata << (8*addr[1:0])) & mem_mask);\n");
+        fprintf(out, "      else rdata <= mem[mem_index] >> (8*addr[1:0]);\n");
+        fprintf(out, "    end\n  end\nend\n\n");
+    }
 
     emit_tb_asm_functions(out, cfg, pc_bits);
     fprintf(out, "reg monitor_valid = 0;\nreg monitor_ready = 0;\n");
@@ -1254,6 +1390,7 @@ static void usage(FILE *out)
     fprintf(out, "  -t CPU        rv32e, rv32em, rv32i, rv32im, or rv64i\n");
     fprintf(out, "  --no-opt      one instruction per state for differential tests\n");
     fprintf(out, "  --opt         parallel superstates (default)\n");
+    fprintf(out, "  --axi         use an AXI4-Lite master for external data RAM\n");
     fprintf(out, "  -g            retain instruction comments in HDL\n");
     fprintf(out, "  -clk NAME     clock signal, default clk\n");
     fprintf(out, "  -rstb NAME    active-low reset, default rstb\n");
@@ -1290,6 +1427,7 @@ int main(int argc, char **argv)
     cfg.pc = "pc";
     cfg.debug = 0;
     cfg.optimize = 1;
+    cfg.axi = 0;
 
     for (i = 1; i < argc; ++i) {
         if (streq(argv[i], "-s"))
@@ -1318,6 +1456,8 @@ int main(int argc, char **argv)
             cfg.optimize = 0;
         else if (streq(argv[i], "--opt"))
             cfg.optimize = 1;
+        else if (streq(argv[i], "--axi"))
+            cfg.axi = 1;
         else if (streq(argv[i], "-h") || streq(argv[i], "--help")) {
             usage(stdout);
             return 0;

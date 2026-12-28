@@ -1,6 +1,11 @@
 # c2hdl
 convert c to hdl
 
+The current implementation is the standalone ISO C99 program `c2hdl.c`.
+`asm2hdl.lisp`, `mealyopt.lisp`, `test-mealyopt.sh`, and the shell/Lisp driver
+`c2hdl.sh` are **deprecated** and retained only for backup and reference. They
+are not removed.
+
 <pre>
 Usage: ./c2hdl.sh [options] -c <file.c> -u <symbol>
 
@@ -18,7 +23,10 @@ Example:
   ./c2hdl.sh -c example/fibonacci.c -o example/fibonacci.o -u fibonacci
 </pre>
 
-## Mealy superstate optimization
+## Deprecated Lisp implementation (backup)
+
+**DEPRECATED:** this section documents the backup Lisp flow. Use `c2hdl.c` for
+new development.
 
 `asm2hdl.lisp` maps one RISC-V instruction to one `pc` state. `mealyopt.lisp`
 schedules straight-line instructions into superstates so independent operations
@@ -114,6 +122,23 @@ state constants, while indirect jumps and returns use the address-mapping
 function. The module's external `pc0` and `pc` interfaces retain their original
 RISC-V address semantics, so `AUIPC`, link registers, testbenches, and ASM-line
 assertions continue to observe architectural addresses.
+
+### AXI4-Lite data-memory mode
+
+The default external data-memory interface remains the original
+`valid/ready` protocol. Pass `--axi` to generate an AXI4-Lite master instead:
+
+<pre>
+./c2hdl --axi -s example/fibonacci.o.s -t rv32e -top fibonacci \
+  -o fibonacci-axi.v -tb fibonacci-axi_tb.sv
+</pre>
+
+The generated `<module>_axi_lite_master` adapts the FSM's native request to the
+AW, W, B, AR, and R channels, including independent AW/W handshakes and duplicate
+request suppression. The generated testbench includes an AXI slave RAM and the
+same ASM-line assertions. `--axi` works with both the default superstate optimizer
+and `--no-opt`. Instruction decode remains inside the generated FSM, so no unused
+external instruction-ROM bus is introduced.
 
 Supported targets are `rv32e`, `rv32em`, `rv32i`, `rv32im`, and `rv64i`. The
 `-clk`, `-rstb`, `-setb`, `-idle`, and `-pc` options rename their corresponding

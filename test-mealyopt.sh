@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# DEPRECATED: regression for the backup Lisp flow; c2hdl.c is the current route.
 # Regression: rebuild every example from C, then compare original and optimized
 # HDL with the same testbench, initial state, memory image and random seed.
 set -euo pipefail
