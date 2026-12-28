@@ -238,35 +238,128 @@ Five entry points still fail iverilog elaboration. See the next section.
 
 ### Remaining defect: `jal` to a named symbol
 
-Calls whose target is printed as a symbol rather than a numeric address, e.g.
+#### Summary
+
+When `objdump` prints a `jal` target as a **named symbol** rather than a bare
+numeric address, the conversion mis-compiles the instruction. The destination
+register and the link-register assignment are emitted in the wrong order, and the
+return address is assigned to a bare number instead of the link register.
+
+This blocks iverilog elaboration for any function that makes such a call.
+
+#### Reproduction files (committed under `example/`)
+
+A minimal case, so the defect can be checked without building the whole kernel:
+
+| file | role |
+|---|---|
+| `example/jal_symbol.c` | 12-line C source that triggers the defect |
+| `example/jal_symbol.o` | prebuilt object, so no cross toolchain is required |
+| `example/jal_symbol.o.s` | disassembly fed to `c2hdl` |
+
+A real-world case from the IVF-PQ kernel:
+
+| file | role |
+|---|---|
+| `example/pqivf_vec_l2sq.o` | prebuilt object |
+| `example/pqivf_vec_l2sq.o.s` | disassembly containing 2 such calls |
+
+#### Minimal reproduction
+
+    ./c2hdl --no-opt -s example/jal_symbol.o.s -t rv32e \
+            -top target_fn -g -o out.v -tb out_tb.sv
+    iverilog -g2012 -s target_fn_tb -o sim.vvp out_tb.sv
+
+The disassembly contains:
 
 ```
-  34:	054000ef          	jal	88 <__mulsi3>
- 130:	ed1ff0ef          	jal	0 <pqi_sq2>
+  44:	fc5ff0ef          	jal	8 <mul_runtime>
+  48:	fb9ff0ef          	jal	0 <helper>
 ```
 
-are mis-compiled. The target fails hex parsing, and the emitted statement
-swaps the destination and the link-register assignment:
+Current output (`--no-opt`):
 
 ```verilog
-'h00000034 : begin pc <= <__mulsi3>; 88 <= pc + 4; end
+'h00000044 : begin pc <= <mul_runtime>; 8 <= pc + 4; end
+'h00000048 : begin pc <= <helper>;      0 <= pc + 4; end
 ```
 
-In the optimised build the same instruction becomes
+iverilog then reports:
+
+```
+./out.v:79: syntax error
+./out.v:79: error: Malformed statement
+```
+
+In the optimised build (`--opt`, and likewise under `--axi`) the same
+instructions become:
 
 ```verilog
     mealy_state <= 0; 88 <= pc + 4;
 ```
 
-Both forms are invalid Verilog: `<...>` is not a literal, `88` lacks a radix
-prefix, and the return-address assignment targets a bare number instead of the
-link register. This blocks elaboration for every function that calls
-`__mulsi3` or jumps to a local helper.
+#### What is wrong
 
-Note this is a regression relative to the previous behaviour: the branch-target
-fix made numeric targets correct, but symbol targets now take a different,
-broken path.
+Three separate defects in one statement:
 
-`example/pqivf.c` defines `__mulsi3` itself, so any build of it produces such a
-call. Workaround until fixed: ensure the callee is inlined, or pass the linker
-a flat address map so `objdump` prints numeric targets.
+1. `pc <= <mul_runtime>` — `<...>` is not a Verilog literal. The symbol name is
+   being emitted as if it were the target value.
+2. `8 <= pc + 4` — the return address is assigned to a bare number. It should go
+   to the link register (`ra`, or `a0`/`a1` depending on the `jal` form).
+3. `8` lacks a radix prefix. Even if the assignment target were correct, `8`
+   would need to be `'h8`.
+
+Defect 3 was fixed for the *direct branch* case by the previous commit; it
+survives here because symbol targets take a different code path.
+
+#### Expected behaviour
+
+For `jal 8 <mul_runtime>` the emitted statement should assign the resolved
+numeric target to the program counter / state register, and the return address to
+the link register:
+
+```verilog
+'h00000044 : begin pc <= 'h8; ra <= 'h48; end
+```
+
+`8` is the call target taken from the disassembly, and `48` is the instruction
+following the `jal` (`44 + 4`), which is the value the link register must hold. The numeric address `8` is already present in the disassembly line — it
+is the token immediately before `<mul_runtime>` — so no symbol resolution is
+actually required. The parser simply needs to read that number instead of the
+symbol text.
+
+#### Suggested fix location
+
+`parse_hex_address()` in `c2hdl.c` rejects `<mul_runtime>`, and the caller then
+falls into a branch that treats the symbol text as a value. Parsing should either:
+
+- accept the numeric address that precedes `<symbol>` in the objdump line, or
+- on parse failure, report a diagnostic naming the instruction rather than
+  emitting malformed HDL.
+
+#### Impact on the IVF-PQ example
+
+`example/pqivf.c` defines `__mulsi3` itself, so every build produces at least one
+such call. Five of the six exported entry points are affected:
+
+| entry point | `jal <symbol>` count | iverilog |
+|---|---|---|
+| `pq_hw_lut_lookup` | 0 | **PASS** |
+| `pq_hw_build_lut` | 4 | FAIL |
+| `pq_encode_residual` | 4 | FAIL |
+| `pq_hw_vec_l2sq` | 2 | FAIL |
+| `pq_hw_vec_normsq` | 2 | FAIL |
+| `pq_hw_ivf_assign` | 2 | FAIL |
+
+`pq_hw_lut_lookup` passes precisely because it makes no calls.
+
+#### What already works
+
+The previous commit fixed two issues, both confirmed here:
+
+- branch targets now carry an `'h` prefix (`pc <= 'h3A;`)
+- `--axi --opt` converts every entry point, including those with conditional
+  branches
+
+The AXI column in the table above reflects that. Only the symbol-target defect
+remains.
