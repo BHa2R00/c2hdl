@@ -174,3 +174,68 @@ Waveform dumping is disabled by default. Compile with `-DFST` to write
 `<module>_tb.fsdb` through `$fsdbDumpfile/$fsdbDumpvars`. The two macros are
 independent; FSDB simulation requires a simulator with the corresponding FSDB
 PLI support.
+
+## Known issues observed while hardening an IVF-PQ kernel
+
+These were found while converting the inference kernels of a pure-C89 IVF-PQ
+vector-search implementation (`example/pqivf.c`) into Mealy FSMs. Each item was
+reproduced on `rv32e` / `ilp32e` with `-Os`.
+
+### 1. Branch targets are emitted without a radix prefix
+
+Conditional branches emit a bare hexadecimal literal as the program counter
+value:
+
+```verilog
+'h00000058 : begin if($signed(a1) != $signed(a4)) pc <= 2c; end
+```
+
+`2c` is not a valid Verilog literal — it needs an `'h` prefix (or a sized form
+such as `8'h2C`). Icarus Verilog rejects it during elaboration:
+
+```
+./fn.v:100: syntax error
+./fn.v:100: error: Malformed statement
+```
+
+This is **not** specific to `--axi`: the same statement appears in plain
+`--no-opt` output, so it blocks iverilog simulation for any function whose
+branches are not statically resolvable.
+
+Affected example: `example/pqivf.c`, kernels `pq_hw_vec_l2sq`,
+`pq_hw_vec_normsq`, `pq_hw_ivf_assign`, `pq_hw_build_lut`,
+`pq_hw_encode_residual` (5 of the 6 exported entry points).
+
+### 2. `--axi --opt` rejects conditional branches
+
+Combining the AXI4-Lite master with the superstate optimizer aborts on functions
+that contain conditional branches:
+
+```
+c2hdl: internal error: unsupported dynamic control instruction
+```
+
+`--axi --no-opt` handles the same input correctly, so the failure is specific to
+the superstate path rather than to the AXI adapter. Reproduced with
+`example/pqivf.c` and with `example/binarysearch.c`.
+
+### 3. `static` kernels are dropped before disassembly
+
+`-Wl,--gc-sections` removes `static` functions that no global symbol references,
+so `objdump` output is empty and FSM conversion has nothing to work from. This
+is expected linker behaviour, but it is easy to hit: `example/pqivf.c` keeps its
+inference kernels `static`, so it ships a set of thin global wrappers
+(`pq_hw_*`) purely to provide `-u` entry points, matching the convention used by
+the other examples (`binarysearch`, `push_a`).
+
+### Workaround used for the measurements
+
+Issue 1 and issue 2 were worked around by measuring state counts statically
+(from the generated Verilog `case` labels) rather than end-to-end through
+simulation. Only `pq_hw_lut_lookup`, which has no conditional branch, completed
+a full `--axi --opt` build plus iverilog simulation.
+
+`test-mealyopt.sh` was also adjusted to strip the `$finish called at <time>`
+timestamp before diffing baseline against optimised logs. The optimised build
+legitimately finishes in fewer cycles, so wall-clock time is expected to differ;
+treating it as a semantic difference produced a false failure.

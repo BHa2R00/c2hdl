@@ -175,8 +175,13 @@ run_one() {
       -o sim.vvp "$name.o_tb.sv" && timeout "${TIMEOUT}s" "$VVP" sim.vvp) \
     > "$work/opt.log" 2>&1
 
-  grep -a -v 'MEALYOPT_CYCLES=' "$work/base.log" > "$work/base.semantic.log"
-  grep -a -v 'MEALYOPT_CYCLES=' "$work/opt.log" > "$work/opt.semantic.log"
+  # Strip the simulation timestamp from the $finish line: the optimized build
+  # legitimately runs in fewer cycles, so wall-clock time is expected to differ.
+  # Everything else (register values, printed results, final pc) must match.
+  sed -E 's/\$finish called at [0-9]+ \(1ps\)/$finish called/' \
+      "$work/base.log" | grep -a -v 'MEALYOPT_CYCLES=' > "$work/base.semantic.log"
+  sed -E 's/\$finish called at [0-9]+ \(1ps\)/$finish called/' \
+      "$work/opt.log" | grep -a -v 'MEALYOPT_CYCLES=' > "$work/opt.semantic.log"
   diff -u "$work/base.semantic.log" "$work/opt.semantic.log"
   diff -u "$base/final.memh" "$opt/final.memh"
 
