@@ -107,6 +107,14 @@ the original one-instruction-per-state FSM for differential regression:
 ./c2hdl --no-opt -s example/fibonacci.o.s -t rv32e -top fibonacci -g -o fibonacci-base.v
 </pre>
 
+Optimized modules use a dense internal `mealy_state` instead of sparse original
+instruction addresses as case labels. `mealy_state_arch` and `mealy_arch_state`
+translate between dense states and architectural PCs. Direct branches use dense
+state constants, while indirect jumps and returns use the address-mapping
+function. The module's external `pc0` and `pc` interfaces retain their original
+RISC-V address semantics, so `AUIPC`, link registers, testbenches, and ASM-line
+assertions continue to observe architectural addresses.
+
 Supported targets are `rv32e`, `rv32em`, `rv32i`, `rv32im`, and `rv64i`. The
 `-clk`, `-rstb`, `-setb`, `-idle`, and `-pc` options rename their corresponding
 signals. All eight C examples have been checked against the Lisp implementation

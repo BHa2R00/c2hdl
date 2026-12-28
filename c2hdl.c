@@ -73,6 +73,7 @@ static size_t label_cap;
 static int reg_used[32];
 static int msb = 31;
 static int unmapped_count;
+static size_t scheduled_groups;
 
 static const char *const reg_names[REG_COUNT] = {
     "ra", "sp", "gp", "tp", "t0", "t1", "t2", "t3",
@@ -643,6 +644,82 @@ static uint32_t max_instruction_pc(void)
     return result;
 }
 
+static size_t next_group(size_t first);
+
+static size_t state_for_pc(uint32_t pc)
+{
+    size_t first = 0;
+    size_t index = 0;
+    while (first < ins_count) {
+        size_t last = next_group(first);
+        if (ins[first].pc == pc)
+            return index;
+        ++index;
+        first = last;
+    }
+    return scheduled_groups; /* architectural return sentinel or invalid target */
+}
+
+static int state_width(void)
+{
+    int bits = 1;
+    size_t states = scheduled_groups + 2; /* normal superstates + two sentinels */
+    while (((size_t)1 << bits) < states)
+        ++bits;
+    return bits;
+}
+
+static void emit_state_value(FILE *out, size_t state)
+{
+    if (state == scheduled_groups)
+        fprintf(out, "MEALY_SENTINEL");
+    else if (state == scheduled_groups + 1)
+        fprintf(out, "MEALY_RETURN");
+    else
+        fprintf(out, "%lu", (unsigned long)state);
+}
+
+static void emit_state_mapping(FILE *out, const Config *cfg, int pc_bits)
+{
+    size_t first = 0;
+    size_t index = 0;
+    uint32_t max_pc = max_instruction_pc();
+    fprintf(out, "localparam integer MEALY_STATE_BITS = %d;\n", state_width());
+    fprintf(out, "localparam [MEALY_STATE_BITS-1:0] MEALY_SENTINEL = %lu;\n",
+            (unsigned long)scheduled_groups);
+    fprintf(out, "localparam [MEALY_STATE_BITS-1:0] MEALY_RETURN = %lu;\n",
+            (unsigned long)(scheduled_groups + 1));
+    fprintf(out, "reg [MEALY_STATE_BITS-1:0] mealy_state;\n");
+    fprintf(out, "function [%d:0] mealy_state_arch;\n", pc_bits - 1);
+    fprintf(out, "  input [MEALY_STATE_BITS-1:0] value;\n  begin\n    case(value)\n");
+    while (first < ins_count) {
+        size_t last = next_group(first);
+        fprintf(out, "      %lu: mealy_state_arch = 'h%X;\n",
+                (unsigned long)index, ins[first].pc);
+        ++index;
+        first = last;
+    }
+    fprintf(out, "      MEALY_SENTINEL: mealy_state_arch = 'h%X;\n", max_pc + 4);
+    fprintf(out, "      MEALY_RETURN: mealy_state_arch = ra0;\n");
+    fprintf(out, "      default: mealy_state_arch = 'h%X;\n", max_pc + 4);
+    fprintf(out, "    endcase\n  end\nendfunction\n");
+    fprintf(out, "assign %s = mealy_state_arch(mealy_state);\n", cfg->pc);
+    fprintf(out, "function [MEALY_STATE_BITS-1:0] mealy_arch_state;\n");
+    fprintf(out, "  input [%d:0] value;\n  begin\n    case(value)\n", pc_bits - 1);
+    first = 0;
+    index = 0;
+    while (first < ins_count) {
+        size_t last = next_group(first);
+        fprintf(out, "      'h%X: mealy_arch_state = %lu;\n",
+                ins[first].pc, (unsigned long)index);
+        ++index;
+        first = last;
+    }
+    fprintf(out, "      'h%X: mealy_arch_state = MEALY_SENTINEL;\n", max_pc + 4);
+    fprintf(out, "      default: mealy_arch_state = MEALY_SENTINEL;\n");
+    fprintf(out, "    endcase\n  end\nendfunction\n");
+}
+
 static void emit_register_ports(FILE *out, int initial)
 {
     int i;
@@ -681,7 +758,8 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "input %s, %s;\n", cfg->clk, cfg->rstb);
     fprintf(out, "input %s;\n", cfg->setb);
     fprintf(out, "output reg %s;\n", cfg->idle);
-    fprintf(out, "output reg [%d:0] %s;\n", pc_bits - 1, cfg->pc);
+    fprintf(out, cfg->optimize ? "output wire [%d:0] %s;\n" : "output reg [%d:0] %s;\n",
+            pc_bits - 1, cfg->pc);
     fprintf(out, "input [%d:0] %s0;\n", pc_bits - 1, cfg->pc);
     fprintf(out, "output reg [%d:0] addr;\n", msb);
     fprintf(out, "output reg [2:0] size;\n");
@@ -701,15 +779,24 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "wire [15:0] rdata_h = rdata;\n");
     fprintf(out, "wire [ 7:0] rdata_b = rdata;\n");
     emit_declared_registers(out);
+    if (cfg->optimize)
+        emit_state_mapping(out, cfg, pc_bits);
     fprintf(out, "always@(negedge %s or posedge %s) begin\n", cfg->rstb, cfg->clk);
     fprintf(out, "  if(!%s) begin\n", cfg->rstb);
     fprintf(out, "    zero <= %d'd0;\n", msb + 1);
     fprintf(out, "    %s <= 1;\n", cfg->idle);
-    fprintf(out, "    valid <= 0;\n    write <= 0;\n    size <= 0;\n    addr = 0;\n  end\n");
+    fprintf(out, "    valid <= 0;\n    write <= 0;\n    size <= 0;\n    addr = 0;\n");
+    if (cfg->optimize)
+        fprintf(out, "    mealy_state <= 0;\n");
+    fprintf(out, "  end\n");
     fprintf(out, "  else begin\n    zero <= %d'd0;\n", msb + 1);
     fprintf(out, "    if(!%s) begin\n", cfg->setb);
-    fprintf(out, "      %s <= (%s0 > 'h%X) ? 'h%X + 4 : %s0;\n",
-            cfg->pc, cfg->pc, max_pc, max_pc, cfg->pc);
+    if (cfg->optimize)
+        fprintf(out, "      mealy_state <= (%s0 == ra0) ? MEALY_RETURN : (%s0 > 'h%X) ? MEALY_SENTINEL : mealy_arch_state(%s0);\n",
+                cfg->pc, cfg->pc, max_pc, cfg->pc);
+    else
+        fprintf(out, "      %s <= (%s0 > 'h%X) ? 'h%X + 4 : %s0;\n",
+                cfg->pc, cfg->pc, max_pc, max_pc, cfg->pc);
     emit_initial_registers(out);
     fprintf(out, "      %s <= 0;\n    end\n", cfg->idle);
     fprintf(out, "    else if(!%s) begin\n", cfg->idle);
@@ -719,12 +806,15 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
         fprintf(out, "      %s <= (%s > 'h%X) ? 'h%X + 4 : %s + 4;\n",
                 cfg->pc, cfg->pc, max_pc, max_pc, cfg->pc);
     fprintf(out, "      if(%s == ra0) %s <= 1;\n", cfg->pc, cfg->idle);
-    fprintf(out, "      case(%s)\n", cfg->pc);
+    fprintf(out, cfg->optimize ? "      case(mealy_state)\n" : "      case(%s)\n", cfg->pc);
 }
 
 static void emit_footer(FILE *out, const Config *cfg)
 {
-    fprintf(out, "        default : %s <= %s;\n", cfg->pc, cfg->pc);
+    if (cfg->optimize)
+        fprintf(out, "        default : mealy_state <= mealy_state;\n");
+    else
+        fprintf(out, "        default : %s <= %s;\n", cfg->pc, cfg->pc);
     fprintf(out, "      endcase\n    end\n  end\nend\nendmodule\n");
 }
 
@@ -766,38 +856,92 @@ static void emit_baseline_group(FILE *out, const Config *cfg, size_t first, size
     }
 }
 
+static void emit_next_state(FILE *out, const Instruction *item, int blocking, const char *indent)
+{
+    fprintf(out, "%smealy_state %s ", indent, blocking ? "=" : "<=");
+    emit_state_value(out, state_for_pc(item->next_pc));
+    fprintf(out, ";\n");
+}
+
+static void emit_dynamic_state(FILE *out, const char *expression, int blocking)
+{
+    fprintf(out, "mealy_state %s ((%s) == ra0) ? MEALY_RETURN : mealy_arch_state(%s);",
+            blocking ? "=" : "<=", expression, expression);
+}
+
+static void emit_control_instruction(FILE *out, const Instruction *item, int blocking)
+{
+    const char *assignment;
+    if (item->flags & INS_LINK) {
+        if (streq(item->op, "jal")) {
+            const char *rd = item->argc >= 2 ? item->arg[0] : "ra";
+            fprintf(out, "mealy_state %s ", blocking ? "=" : "<=");
+            emit_state_value(out, state_for_pc(item->target));
+            fprintf(out, "; %s <= pc + 4;", rd);
+        } else {
+            const char *rd = item->argc >= 3 ? item->arg[0] : item->arg[1];
+            const char *of = item->argc >= 3 ? item->arg[1] : item->arg[0];
+            const char *base = item->argc >= 3 ? item->arg[2] : item->arg[1];
+            char expression[2 * ARG_CAP + 32];
+            (void)snprintf(expression, sizeof(expression), "$signed(%s) + $signed(%s)", of, base);
+            emit_dynamic_state(out, expression, blocking);
+            fprintf(out, " %s <= pc + 4;", rd);
+        }
+        return;
+    }
+    if (item->has_target) {
+        assignment = strstr(item->body, "pc <=");
+        if (!assignment)
+            die("internal error: direct control assignment not found");
+        fprintf(out, "%.*smealy_state %s ", (int)(assignment - item->body), item->body,
+                blocking ? "=" : "<=");
+        emit_state_value(out, state_for_pc(item->target));
+        fprintf(out, ";");
+        return;
+    }
+    if (streq(item->op, "ret"))
+        emit_dynamic_state(out, "ra", blocking);
+    else if (streq(item->op, "jr"))
+        emit_dynamic_state(out, item->arg[0], blocking);
+    else
+        die("internal error: unsupported dynamic control instruction");
+}
+
 static void emit_pure_instruction(FILE *out, const Config *cfg, const Instruction *item)
 {
     emit_debug(out, cfg, item);
-    fprintf(out, "    %s = 'h%X;\n", cfg->pc, item->pc);
-    if (item->flags & INS_CONTROL)
-        fprintf(out, "    %s = 'h%X;\n", cfg->pc, item->next_pc);
-    if (item->body && *item->body) {
-        fputc(' ', out);
-        fputc(' ', out);
-        fputc(' ', out);
-        fputc(' ', out);
+    fputs("    ", out);
+    if (item->flags & INS_CONTROL) {
+        emit_next_state(out, item, 1, "");
+        fputs("    ", out);
+        emit_control_instruction(out, item, 1);
+        fputc('\n', out);
+    } else if (streq(item->op, "auipc")) {
+        /* AUIPC needs the original architectural address, not the dense state. */
+        fprintf(out, "%s = 'h%X + (%s << 12);\n", item->arg[0], item->pc, item->arg[1]);
+    } else if (item->body && *item->body) {
         emit_body(out, item->body, 1);
         fputc('\n', out);
     }
-    if (!(item->flags & INS_CONTROL))
-        fprintf(out, "    %s = 'h%X;\n", cfg->pc, item->next_pc);
 }
 
-static void emit_memory_issue(FILE *out, const Config *cfg, const Instruction *item, uint32_t leader)
+static void emit_memory_issue(FILE *out, const Instruction *item, size_t leader_state)
 {
     fprintf(out, "      addr = $signed(%s) + $signed(%s); valid <= 1; write <= %d; size <= %d; ",
             item->mem_of, item->mem_base, item->mem_write, item->mem_size);
     if (item->mem_write)
         fprintf(out, "wdata <= %s%s; ", item->mem_rd,
                 item->mem_size == 2 ? "" : item->mem_size == 1 ? "[15:0]" : "[7:0]");
-    fprintf(out, "%s <= 'h%X;\n", cfg->pc, leader);
+    fprintf(out, "mealy_state <= ");
+    emit_state_value(out, leader_state);
+    fprintf(out, ";\n");
 }
 
 static void emit_optimized_group(FILE *out, const Config *cfg, size_t first, size_t last)
 {
     size_t i;
     size_t memory = last;
+    size_t group_state = state_for_pc(ins[first].pc);
     int has_memory = 0;
     for (i = first; i < last; ++i)
         if (ins[i].flags & INS_MEMORY) {
@@ -805,27 +949,32 @@ static void emit_optimized_group(FILE *out, const Config *cfg, size_t first, siz
             has_memory = 1;
             break;
         }
-    fprintf(out, "'h%08X : begin\n", ins[first].pc);
+    fprintf(out, "// architectural entry 'h%X\n", ins[first].pc);
+    fprintf(out, "%lu : begin\n", (unsigned long)group_state);
     if (ins[first].flags & INS_LINK) {
-        fprintf(out, "    %s <= 'h%X; ", cfg->pc, ins[first].next_pc);
-        emit_body(out, ins[first].body, 0);
+        emit_next_state(out, &ins[first], 0, "    ");
+        fputs("    ", out);
+        emit_control_instruction(out, &ins[first], 0);
         fprintf(out, "\nend\n");
         return;
     }
     if (!has_memory) {
         for (i = first; i < last; ++i)
             emit_pure_instruction(out, cfg, &ins[i]);
+        if (!(ins[last - 1].flags & INS_CONTROL))
+            emit_next_state(out, &ins[last - 1], 1, "    ");
         fprintf(out, "end\n");
         return;
     }
     fprintf(out, "    if(!valid) begin\n");
     for (i = first; i < memory; ++i)
         emit_pure_instruction(out, cfg, &ins[i]);
-    emit_memory_issue(out, cfg, &ins[memory], ins[first].pc);
+    emit_memory_issue(out, &ins[memory], group_state);
     fprintf(out, "    end\n");
-    fprintf(out, "    else if(valid && !ready) begin %s <= %s; end\n", cfg->pc, cfg->pc);
+    fprintf(out, "    else if(valid && !ready) begin mealy_state <= mealy_state; end\n");
     fprintf(out, "    else if(valid && ready) begin\n      valid <= 0;\n");
-    fprintf(out, "      %s = 'h%X;\n", cfg->pc, ins[memory].next_pc);
+    if (!(ins[last - 1].flags & INS_CONTROL))
+        emit_next_state(out, &ins[last - 1], 1, "      ");
     if (ins[memory].mem_load)
         fprintf(out, "      %s = %s;\n", ins[memory].mem_rd, ins[memory].mem_expr);
     for (i = memory + 1; i < last; ++i)
@@ -1194,8 +1343,15 @@ int main(int argc, char **argv)
     }
 
     read_assembly(&cfg);
-    if (cfg.optimize)
+    scheduled_groups = 0;
+    if (cfg.optimize) {
+        size_t first = 0;
         mark_leaders();
+        while (first < ins_count) {
+            first = next_group(first);
+            ++scheduled_groups;
+        }
+    }
     out = cfg.output ? fopen(cfg.output, "w") : stdout;
     if (!out) {
         fprintf(stderr, "c2hdl: cannot create %s\n", cfg.output);
