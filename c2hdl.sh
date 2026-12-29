@@ -5,6 +5,8 @@ MABI=ilp32e
 CC=riscv32-linux-gnu-gcc
 OBJDUMP=riscv32-linux-gnu-objdump
 OBJCOPY=riscv32-linux-gnu-objcopy
+HOSTCC=${HOSTCC:-cc}
+C2HDLC=${C2HDLC:-./.c2hdl-host}
 C_FILES=()
 LD_ARGS=()
 U_NAMES=()
@@ -22,7 +24,7 @@ show_help() {
   echo "  -c <file.c>      Source file to compile (can be used multiple times)"
   echo "  -u <symbol>      Keep symbol/entry point (can be used multiple times)"
   echo "  -objdump <cmd>   Path to objdump utility"
-  echo "  -ilp        Compact the generated FSM into parallel superstates"
+  echo "  -ilp        Enable GCC ILP flags and compact the FSM into superstates"
   echo ""
   echo "Example:"
   echo "  $0 -c example/fibonacci.c -o example/fibonacci.o -u fibonacci"
@@ -74,6 +76,35 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$ILP" -eq 1 ]]; then
+  OPT_FLAGS=(
+    -O2
+    -fschedule-insns
+    -fschedule-insns2
+    -frename-registers
+    -finline-small-functions
+    -finline-functions
+    -fipa-cp
+    -fomit-frame-pointer
+    -funroll-loops
+    -floop-unroll-and-jam
+    -fivopts
+    -fstrict-aliasing
+  )
+  echo "GCC optimization policy: ILP"
+else
+  OPT_FLAGS=(
+    -Os
+    -fno-omit-frame-pointer
+    -fno-schedule-insns
+    -fno-schedule-insns2
+    -fno-rename-registers
+    -fno-unroll-loops
+  )
+  echo "GCC optimization policy: minimum ROM"
+fi
+
 if [ -n "$OUTPUT_NAME" ]; then
     BASE=$(basename "$OUTPUT_NAME" .o)
 else
@@ -87,7 +118,7 @@ $CC \
   -I ./include \
   -march=${ARCH} \
   -mabi=${MABI} \
-  -g -Os \
+  -g "${OPT_FLAGS[@]}" \
   -ffreestanding \
   -fno-stack-protector \
   -fno-common \
@@ -97,11 +128,6 @@ $CC \
   -fdata-sections \
   -fno-stack-protector \
   -fno-common \
-  -fno-omit-frame-pointer \
-  -fno-schedule-insns \
-  -fno-schedule-insns2 \
-  -fno-rename-registers \
-  -fno-unroll-loops \
   -fno-tree-vectorize \
   -Wl,--gc-sections \
   -Wl,--no-relax \
@@ -129,7 +155,10 @@ for name in "${U_NAMES[@]}"; do
     echo "Generating Verilog for entry: $name"
     sbcl --script asm2hdl.lisp -g -s "$DUMP" -t "$ARCH" -o "${GCOBJ}.v" -top "$BASE"
     if [[ "$ILP" -eq 1 ]]; then
-      sbcl --script ilp.lisp -i "${GCOBJ}.v" -o "${GCOBJ}.ilp.v" || exit 1
+      if [[ ! -x "$C2HDLC" ]]; then
+        "$HOSTCC" -std=c99 -O2 -Wall -Wextra -Werror -o "$C2HDLC" c2hdl.c || exit 1
+      fi
+      "$C2HDLC" --opt -g -s "$DUMP" -t "$ARCH" -o "${GCOBJ}.ilp.v" -top "$BASE" || exit 1
       mv "${GCOBJ}.ilp.v" "${GCOBJ}.v"
     fi
 done

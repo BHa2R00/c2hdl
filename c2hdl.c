@@ -1278,6 +1278,73 @@ static void emit_tb_asm_functions(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "    default: asm_mem_line = asm_line(value);\n  endcase\nendfunction\n\n");
 }
 
+static void emit_tb_parallel_instruction(FILE *out, const Instruction *item)
+{
+    fprintf(out, "      $display(\"    ");
+    emit_sv_asm_instruction(out, item);
+    fprintf(out, "\");\n");
+}
+
+static void emit_tb_parallel_phase(FILE *out, const char *entry, const char *phase,
+                                   size_t first, size_t last)
+{
+    size_t i;
+    fprintf(out, "      $display(\"PARALLEL %s entry=%s instructions=%lu\");\n",
+            phase, entry, (unsigned long)(last - first));
+    fprintf(out, "    fork\n");
+    for (i = first; i < last; ++i)
+        emit_tb_parallel_instruction(out, &ins[i]);
+    fprintf(out, "    join\n");
+}
+
+static void emit_tb_parallel_task(FILE *out, const Config *cfg, int pc_bits)
+{
+    size_t first = 0;
+    fprintf(out, "task automatic debug_parallel(input logic [%d:0] value);\n", pc_bits - 1);
+    fprintf(out, "begin\n  case(value)\n");
+    if (cfg->optimize) {
+        while (first < ins_count) {
+            size_t last = next_group(first);
+            size_t memory = last;
+            size_t i;
+            char entry[16];
+            (void)snprintf(entry, sizeof(entry), "'h%X", ins[first].pc);
+            for (i = first; i < last; ++i)
+                if (ins[i].flags & INS_MEMORY) {
+                    memory = i;
+                    break;
+                }
+            if (memory == last) {
+                if (last - first > 1) {
+                    fprintf(out, "    'h%X: begin\n", ins[first].pc);
+                    emit_tb_parallel_phase(out, entry, "COMB", first, last);
+                    fprintf(out, "    end\n");
+                }
+            } else {
+                int printed = 0;
+                if (memory - first + 1 > 1) {
+                    if (!printed) {
+                        fprintf(out, "    'h%X: begin\n", ins[first].pc);
+                        printed = 1;
+                    }
+                    emit_tb_parallel_phase(out, entry, "ISSUE", first, memory + 1);
+                }
+                if (last - memory - 1 > 1) {
+                    if (!printed) {
+                        fprintf(out, "    'h%X: begin\n", ins[first].pc);
+                        printed = 1;
+                    }
+                    emit_tb_parallel_phase(out, entry, "COMPLETE", memory + 1, last);
+                }
+                if (printed)
+                    fprintf(out, "    end\n");
+            }
+            first = last;
+        }
+    }
+    fprintf(out, "    default: begin end\n  endcase\nend\nendtask\n\n");
+}
+
 static const char *path_basename(const char *path)
 {
     const char *slash = strrchr(path, '/');
@@ -1377,19 +1444,26 @@ static void emit_testbench(const Config *cfg, int pc_bits)
     }
 
     emit_tb_asm_functions(out, cfg, pc_bits);
+    emit_tb_parallel_task(out, cfg, pc_bits);
     fprintf(out, "reg monitor_valid = 0;\nreg monitor_ready = 0;\n");
     fprintf(out, "reg [PC_BITS-1:0] monitor_pc = 0;\n");
     fprintf(out, "reg [31:0] monitor_addr = 0;\nreg [31:0] monitor_wdata = 0;\n");
     fprintf(out, "reg [2:0] monitor_size = 0;\nreg monitor_write = 0;\n");
-    fprintf(out, "reg [PC_BITS-1:0] printed_pc = {PC_BITS{1'bx}};\n\n");
+    fprintf(out, "reg [PC_BITS-1:0] printed_pc = {PC_BITS{1'bx}};\n");
+    fprintf(out, "reg [PC_BITS-1:0] parallel_printed_pc = {PC_BITS{1'bx}};\n\n");
     fprintf(out, "always @(posedge clk) begin\n");
     fprintf(out, "  if (!rstb || !setb) begin\n");
     fprintf(out, "    monitor_valid <= 0;\n    monitor_ready <= 0;\n    printed_pc <= {PC_BITS{1'bx}};\n");
+    fprintf(out, "    parallel_printed_pc <= {PC_BITS{1'bx}};\n");
     fprintf(out, "  end else begin\n");
     fprintf(out, "    if (!idle) begin\n");
     fprintf(out, "      assert (asm_known(pc)) else $fatal(1,\"No converted ASM line for pc=%%h\", pc);\n");
     fprintf(out, "`ifdef DEBUG_ASM\n");
-    fprintf(out, "      if (pc != printed_pc) $display(\"ASM pc=%%h\\n%%s\", pc, asm_line(pc));\n");
+    fprintf(out, "      if (pc !== printed_pc) $display(\"ASM pc=%%h\\n%%s\", pc, asm_line(pc));\n");
+    fprintf(out, "`endif\n");
+    fprintf(out, "`ifdef DEBUG_PARALLEL\n");
+    fprintf(out, "      if (pc !== parallel_printed_pc && pc != RA0) debug_parallel(pc);\n");
+    fprintf(out, "      parallel_printed_pc <= pc;\n");
     fprintf(out, "`endif\n");
     fprintf(out, "    end\n");
     fprintf(out, "    if (valid) begin\n");

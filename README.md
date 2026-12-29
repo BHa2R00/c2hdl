@@ -42,6 +42,16 @@ Generate an optimized FSM directly:
 ./c2hdl.sh -ilp -c example/tea.c -o example/tea.o -u tinyenc -u tinydec
 </pre>
 
+`-ilp` selects an ILP-oriented GCC profile as well as the HDL superstate pass:
+`-O2`, both instruction schedulers, register renaming, function inlining, loop
+unrolling, loop-unroll-and-jam, induction-variable optimizations, omitted frame
+pointers, and strict aliasing. Without `-ilp`, the original minimum-ROM profile
+is preserved: `-Os`, no instruction scheduling or register renaming, no loop
+unrolling, and an explicit frame pointer. Vectorization remains disabled in both
+profiles because the generated backends are scalar. For the `-ilp` path,
+`c2hdl.sh` builds the current `c2hdl.c` optimizer with `HOSTCC` (or reuses the
+binary named by `C2HDLC`) instead of invoking deprecated `ilp.lisp`.
+
 Or optimize an existing `asm2hdl.lisp` result without changing its module name:
 
 <pre>
@@ -166,8 +176,13 @@ identify the specific load or store within that block. The timeout assertion
 also reports the last active assembly block.
 
 Compile the testbench with `-DDEBUG_ASM` to print every entered state and its
-assembly text. Edit the generated initialization block when an example needs
-specific input data or memory-mapped peripherals.
+assembly text. Compile with `-DDEBUG_PARALLEL` to print the original instructions
+scheduled into each parallel superstate. The latter uses `fork ... join` groups:
+`COMB` marks a combinational superstate, while `ISSUE` and `COMPLETE` separate the
+two phases around a memory request. Only phases containing at least two
+instructions are reported. Concurrent display order is not guaranteed, but each
+line carries its original instruction PC. Edit the generated initialization
+block when an example needs specific input data or memory-mapped peripherals.
 
 Waveform dumping is disabled by default. Compile with `-DFST` to write
 `<module>_tb.fst` through `$dumpfile/$dumpvars`, or with `-DFSDB` to write
