@@ -157,6 +157,7 @@ used.
 
    <pre>
    quicksort sorted-array check: PASS (75 distinct signed values)
+   PASS quicksort C probes: localized readelf markers
    PASS quicksort C probes: PC, registers, variables, and final RAM match
    PASS quicksort C ILP: cycles ... -> ...; output and final RAM match
    </pre>
@@ -255,7 +256,7 @@ source-named probes, pass the location information for the same ELF object used
 to produce the disassembly:
 
 <pre>
-riscv64-linux-gnu-readelf --debug-dump=info,loc fibonacci.o > fibonacci.debug
+LC_ALL=C riscv64-linux-gnu-readelf --debug-dump=info,loc fibonacci.o > fibonacci.debug
 ./c2hdl -s fibonacci.o.s -t rv32e -top fibonacci \
   -o fibonacci.v -tb fibonacci_tb.sv --debug-info fibonacci.debug
 </pre>
@@ -336,61 +337,36 @@ flow. All native differential runs, local-variable/PC/register assertions, and
 final-RAM comparisons pass. The GCC 16 run completes with matching output and
 memory and `41317 -> 33189` cycles.
 
-## Open issue: the DWARF probe parser depends on the readelf locale
+## Resolved: readelf locale handling for DWARF probes
 
-`cee9d39` fixed location-list resolution, and with `LANG=C` the regression now
-completes: all three runbook success lines appear and the exit status is 0, with
-60 `c_probe_` signals and 15 behaviour assertions generated.
-
-On a Chinese locale the same tree still fails, with the same output as before the
-fix:
-
-<pre>
-c2hdl: warning: no register-resident C variables found in debug info
-...
-generated testbench has no C-variable behavior checks
-</pre>
-
-### Cause
-
-`test-c2hdl-quicksort.sh` pipes `readelf` output straight into
-`quicksort.debug`, and binutils translates its section text. The new parser in
-`c2hdl.c` matches three English markers, but only one of them is translated:
-
-<pre>
-LC_ALL=zh_CN.UTF-8 readelf --debug-dump=info,loc quicksort.o
-  (base address)   0     <- translated away
-  views at         24    <- unchanged
-  <End of list>    0     <- translated away
-</pre>
-
-The list terminator is the one that matters. `read_debug_info()` clears
-`active_location_valid` on `<End of list>`, so without it every variable keeps
-the last location-list offset and the parser never advances past the first list.
-`(base address)` is also absent, which removes the other way a list is entered.
-
-Both markers come back under `LANG=C`, which is why the run passes there.
-
-### Suggested fix
-
-Force the locale where the dump is produced, so the artifact does not depend on
-the caller's environment:
+The location-list regression exposed a second environment dependency: binutils
+can translate `(base address)` and `<End of list>` while leaving the numeric
+records intact. The regression now fixes the locale at the point where the
+artifact is produced:
 
 <pre>
 LC_ALL=C "$READELF" --debug-dump=info,loc "$WORK/quicksort.o" \
   > "$WORK/quicksort.debug"
 </pre>
 
-Setting it inside `c2hdl.c` as well would make the tool independent of how the
-debug file was produced, since `readelf` output can arrive from anywhere.
+This makes `quicksort.debug` deterministic regardless of the caller's `LANG` or
+`LC_ALL`; the manual readelf example above uses the same prefix.
 
-The misleading part is the diagnostic. `no register-resident C variables found`
-points at DWARF parsing, which sends the reader back to the location-list work
-that `cee9d39` had already fixed. Reporting the marker mismatch separately, or
-warning when the dump contains no recognisable location-list markers at all,
-would make this failure self-identifying.
+The standalone parser also no longer depends on those two English markers. A
+numeric record whose first offset matches a `DW_AT_location` list is retained as
+a pending base entry, and the following `views at` record activates that list.
+Blank structural separators clear the active list even when the textual end
+marker is translated. Legacy three-column records are unchanged.
 
-Reproduced on binutils 2.47 with `zh_CN.UTF-8` and `C`.
+A regression self-test replaces `(base address)` and `<End of list>` with
+Chinese text in a copy of the readelf artifact, regenerates the optimized
+testbench, and requires it to be byte-identical to the C-locale testbench. This
+checks standalone `c2hdl.c` behavior rather than only verifying the script's
+locale override. The runbook therefore also accepts this success line:
+
+<pre>
+PASS quicksort C probes: localized readelf markers
+</pre>
 
 ## Resolved hardening issues in IVF-PQ conversion
 

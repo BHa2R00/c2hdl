@@ -67,7 +67,7 @@ OPT_FLAGS=(
 "$OBJCOPY" -O binary "$WORK/quicksort.o" "$WORK/quicksort.o.bin"
 hexdump -s 4096 -v -e '/4 "%08x\n"' "$WORK/quicksort.o.bin" \
   > "$WORK/quicksort.o_32.memh"
-"$READELF" --debug-dump=info,loc "$WORK/quicksort.o" > "$WORK/quicksort.debug"
+LC_ALL=C "$READELF" --debug-dump=info,loc "$WORK/quicksort.o" > "$WORK/quicksort.debug"
 
 "$C2HDL" --no-opt -g -s "$WORK/quicksort.o.s" -t rv32e \
   -o "$WORK/base/quicksort.o.v" -top quicksort \
@@ -186,6 +186,22 @@ if any(signed[index] > signed[index + 1] for index in range(74)):
     raise SystemExit("quicksort output is not sorted as signed 32-bit data")
 print("quicksort sorted-array check: PASS (75 distinct signed values)")
 PY
+
+# The parser must also accept an already-localized readelf artifact.  Preserve
+# the numeric records and untranslated "views at" text observed in binutils,
+# but translate both markers that previously controlled list tracking.
+python3 - "$WORK/quicksort.debug" "$WORK/quicksort.localized.debug" <<'PY'
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+text = text.replace("(base address)", "(基地址)")
+text = text.replace("<End of list>", "<列表结束>")
+open(sys.argv[2], "w", encoding="utf-8").write(text)
+PY
+"$C2HDL" --opt -g -s "$WORK/quicksort.o.s" -t rv32e \
+  -o "$WORK/opt/quicksort.o.v" -top quicksort \
+  -tb "$WORK/opt/localized_tb.sv" --debug-info "$WORK/quicksort.localized.debug"
+cmp "$WORK/opt/c_model_tb.sv" "$WORK/opt/localized_tb.sv"
+echo "PASS quicksort C probes: localized readelf markers"
 
 # Also run the generated testbenches themselves.  Their DWARF probes and
 # sequential reference model check every committed register, valid C-variable

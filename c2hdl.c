@@ -797,6 +797,16 @@ static void assign_c_probe_names(void)
     }
 }
 
+static int c_location_offset_used(uint32_t offset)
+{
+    size_t i;
+    for (i = 0; i < c_variable_count; ++i)
+        if (c_variables[i].has_location_list &&
+            c_variables[i].location_offset == offset)
+            return 1;
+    return 0;
+}
+
 static void read_debug_info(const char *path)
 {
     FILE *file = fopen(path, "r");
@@ -807,7 +817,9 @@ static void read_debug_info(const char *path)
     uint32_t function_start = 0;
     uint32_t function_end = UINT32_MAX;
     uint32_t active_location_offset = 0;
+    uint32_t pending_location_offset = 0;
     int active_location_valid = 0;
+    int pending_location_valid = 0;
     int die_kind = 0;
     int direct_reg = -1;
     int has_list = 0;
@@ -818,6 +830,13 @@ static void read_debug_info(const char *path)
     while (fgets(line, sizeof(line), file)) {
         char *text = trim(line);
         char *attribute;
+        /* List separators are structural even when readelf translates its
+         * human-readable <End of list> marker. */
+        if (!*text) {
+            active_location_valid = 0;
+            pending_location_valid = 0;
+            continue;
+        }
         if (strstr(text, "Abbrev Number:") && strstr(text, "DW_TAG_")) {
             commit_c_variable(die_kind, function_name, variable_name, direct_reg,
                               has_list, location_offset, function_start, function_end);
@@ -889,22 +908,24 @@ static void read_debug_info(const char *path)
                 active_location_valid = 0;
                 continue;
             }
-            /* binutils 2.47 prints DWARF view-based lists on separate lines:
-             *   00000010 000001c8 (base address)
-             *   00000015 v... views at ... for:
-             *            000001c8 00000208 (DW_OP_reg10 (a0))
-             * The DW_AT_location offset is the base-address entry, or the first
-             * views entry when no base-address entry is present. */
-            if (sscanf(text, "%lx", &offset) == 1 &&
-                (strstr(text, "(base address)") || strstr(text, "views at"))) {
-                for (i = 0; i < c_variable_count; ++i) {
-                    if (c_variables[i].has_location_list &&
-                        c_variables[i].location_offset == (uint32_t)offset) {
-                        active_location_offset = (uint32_t)offset;
-                        active_location_valid = 1;
-                        break;
-                    }
+            /* binutils 2.47 prints DWARF view-based lists on separate lines.
+             * Use numeric records and blank separators instead of requiring the
+             * English base-address/end-of-list translations. */
+            if (sscanf(text, "%lx", &offset) == 1 && strstr(text, "views at")) {
+                if (pending_location_valid) {
+                    active_location_offset = pending_location_offset;
+                    active_location_valid = 1;
+                } else if (c_location_offset_used((uint32_t)offset)) {
+                    active_location_offset = (uint32_t)offset;
+                    active_location_valid = 1;
                 }
+                pending_location_valid = 0;
+                continue;
+            }
+            if (sscanf(text, "%lx %lx", &offset, &start) == 2 &&
+                !strstr(text, "DW_OP_") && c_location_offset_used((uint32_t)offset)) {
+                pending_location_offset = (uint32_t)offset;
+                pending_location_valid = 1;
                 continue;
             }
             if (sscanf(text, "%lx %lx %lx", &offset, &start, &end) == 3 &&
