@@ -11,6 +11,7 @@ C_FILES=()
 LD_ARGS=()
 U_NAMES=()
 OUTPUT_NAME="a.out.v"
+LD_SCRIPT="mem.ld"
 ILP=0
 show_help() {
   echo "Usage: $0 [options] -c <file.c> -u <symbol>"
@@ -21,6 +22,7 @@ show_help() {
   echo "  -mabi <abi>      RISC-V ABI (default: ilp32e)"
   echo "  -cc <compiler>   Compiler path (default: riscv32-linux-gnu-gcc)"
   echo "  -o <file.o>      Output object file name"
+  echo "  -ld <file.ld>   Linker script for -T (default: mem.ld)"
   echo "  -c <file.c>      Source file to compile (can be used multiple times)"
   echo "  -u <symbol>      Keep symbol/entry point (can be used multiple times)"
   echo "  -objdump <cmd>   Path to objdump utility"
@@ -54,6 +56,10 @@ while [[ $# -gt 0 ]]; do
     -ilp)
       ILP=1
       shift
+      ;;
+    -ld)
+      LD_SCRIPT="$2"
+      shift 2
       ;;
     -c)
       C_FILES+=("$2")
@@ -105,6 +111,11 @@ else
   echo "GCC optimization policy: minimum ROM"
 fi
 
+if [ ! -f "$LD_SCRIPT" ]; then
+  echo "c2hdl.sh: linker script not found: $LD_SCRIPT" >&2
+  exit 1
+fi
+
 if [ -n "$OUTPUT_NAME" ]; then
     BASE=$(basename "$OUTPUT_NAME" .o)
 else
@@ -131,7 +142,7 @@ $CC \
   -fno-tree-vectorize \
   -Wl,--gc-sections \
   -Wl,--no-relax \
-  -T mem.ld \
+  -T "$LD_SCRIPT" \
   "${LD_ARGS[@]}" \
   "${C_FILES[@]}" \
   -o "$GCOBJ" || exit 1
