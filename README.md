@@ -260,6 +260,46 @@ The five functions with calls settle at 11529 cycles because the generated
 testbench runs the kernel to completion on default inputs; `pq_hw_lut_lookup`
 finishes in 9 cycles since it performs no memory traffic.
 
+### Superstate optimization results (legacy examples)
+
+Measured against `9d9fd6c` with the default minimum-ROM profile. State counts
+come from c2hdl's own report, and cycles are `--axi --opt` simulations of the
+generated assertion testbench.
+
+| example | asm | `--no-opt` | `--opt` | max instr/state | cycles | iverilog |
+|---|---|---|---|---|---|---|
+| `fibonacci` | 37 | 37 instr | 23 superstates | 3 | 56 | **PASS** |
+| `binarysearch` | 21 | 21 instr | 8 superstates | 7 | 22 | **PASS** |
+| `levenshtein` | 58 | 58 instr | 36 superstates | 4 | 3 | **PASS** |
+| `tea` | 146 | 146 instr | 56 superstates | 13 | 63 | **PASS** |
+| `quicksort` | 227 | 227 instr | 142 superstates | 4 | 51 | **PASS** |
+| `insertsort` | 135 | 135 instr | 76 superstates | 3 | 51 | **PASS** |
+
+Cycle reduction against the unoptimized `--no-opt` build, measured with the
+repository testbenches:
+
+| example | `--no-opt` | `--opt` | reduction |
+|---|---|---|---|
+| `fibonacci` | 39 | 34 | 12.8% |
+| `binarysearch` | 19 | 14 | 26.3% |
+| `levenshtein` | 5 | 3 | 40.0% |
+| `tea` | 137 | 55 | 59.9% |
+| `quicksort` | 38 | 31 | 18.4% |
+| `insertsort` | 38 | 31 | 18.4% |
+
+Compression depth tracks the ratio of ALU work to memory traffic, because a
+superstate may contain at most one memory operation. `tea` reaches 13
+instructions per superstate since its `swmul` inner loop is pure shift-and-add
+with no load or store, while `insertsort` and `quicksort` settle at 3 and 4
+because every arithmetic instruction is followed by a load or store.
+
+The `-ilp` GCC profile reduces the assembly fed to the converter as well. For
+`fibonacci`, `-O2` inlines `fibonacci_step` into `fibonacci` and removes the
+call, so the disassembly shrinks from 66 lines to 32 (37 instruction lines down
+to 14, with the single `jal` eliminated). Vectorization stays disabled in both
+profiles because the generated backends are scalar.
+
+
 ### Fixed: `jal` to a named symbol
 
 Objdump can print a call as `jal 8 <mul_runtime>`. The parser now treats the
