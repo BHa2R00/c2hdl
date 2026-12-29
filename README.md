@@ -294,68 +294,47 @@ Waveform dumping is disabled by default. Compile with `-DFST` to write
 independent; FSDB simulation requires a simulator with the corresponding FSDB
 PLI support.
 
-## Open issue: C-variable probes are not extracted under the ILP profile
+## Resolved: location-list C-variable probes under the ILP profile
 
-`bash test-c2hdl-quicksort.sh` exits nonzero on a current toolchain. The first
-two checks pass, then the runbook's third and fourth success lines never appear:
-
-<pre>
-c2hdl: warning: no register-resident C variables found in debug info
-c2hdl: 203 instructions -> 134 superstates, max 3 instructions/state, 127 memory superstates
-=== quicksort: simulate base
-=== quicksort: simulate opt
-quicksort sorted-array check: PASS (75 distinct signed values)
-generated testbench has no C-variable behavior checks
-</pre>
-
-Exit status is 1. The differential runs and the sorted-array check are fine
-(`C2HDL_CYCLES` 41317 for `--no-opt` versus 33189 for `--opt`, with matching
-output and final RAM); only the C-variable layer is missing.
-
-### Cause
-
-`emit_tb_c_model()` is gated on `usable_c_variable_count()`, so when no C
-variable resolves the whole reference model and its assertions are skipped.
-`parse_dwarf_register()` accepts only an inline `DW_OP_reg` in `DW_AT_location`:
+A local regression reported that the sorted-array comparison passed but the
+generated testbench contained no C-variable behavior checks. The underlying
+compatibility issue was the readelf location-list format. The parser accepted
+legacy one-line entries with an explicit offset:
 
 <pre>
-const char *op = strstr(text, "DW_OP_reg");
+00000010 000001c8 00000208 (DW_OP_reg10 (a0))
 </pre>
 
-Under the ILP GCC profile the quicksort locals are not described that way. Their
-`DW_AT_location` values are location lists, and the registers they resolve to
-live in `.debug_loc` rather than in `.debug_info`:
+Newer binutils can instead print view-based `.debug_loc` or `.debug_loclists`
+entries across several lines:
 
 <pre>
-DW_AT_location    : 0x10 (location list)                 <- 11 such entries
-DW_AT_location    : 2 byte block: 91 70 (DW_OP_fbreg: -16)
-DW_AT_location    : 1 byte block: 5a (DW_OP_reg10 (a0))   <- the 'f' parameter only
+00000010 000001c8 (base address)
+00000015 v0000000 v0000017 views at 0000000c for:
+         000001c8 00000208 (DW_OP_reg10 (a0))
 </pre>
 
-`.debug_info` holds 6 inline `DW_OP_reg` entries, all of them the `f` parameter,
-so that is the only variable the parser accepts. A further 21 `DW_OP_reg`
-occurrences sit in the `.debug_loc` expansion that the parser never reads.
+The parser now tracks the active list offset through `base address` and
+`views at ... for:` records, then resolves the following PC-range expression.
+Lists without a base-address record use their first `views` offset. Legacy
+three-column entries remain supported. Each range retains its own register, so
+a variable whose register changes across PC intervals selects the appropriate
+DUT and reference register in the generated combinational probe.
 
-The same rejection happens at `-O0`, where the locals are stack-allocated:
+`DW_OP_entry_value`, `DW_OP_bregN`, `DW_OP_fbreg`, and other non-simple-register
+expressions are deliberately skipped rather than presented as a register probe.
+Their architectural effects remain covered by the register and final-RAM checks.
 
-<pre>
-DW_AT_location    : 2 byte block: 91 68 (DW_OP_fbreg: -24)
-</pre>
+The regression was also strengthened: merely finding an arbitrary `c_probe_`
+or a function parameter is no longer enough. Both generated testbenches must
+contain the location-list-backed local probes `c_probe_quicksort_q`,
+`c_probe_quicksort_r`, and `c_probe_quicksort_p` before simulation starts.
 
-Excluding stack-allocated locals looks deliberate. Location lists are a separate
-case and are common at `-O2`, so the ILP profile cannot produce probes today.
-
-### What a fix would need
-
-Resolve each variable's location list against `.debug_loc`, select the entry
-covering the current PC, and read the register from it. That also means deciding
-the semantics of a variable whose register changes across PC ranges: the probe
-would have to track the interval, not a single register. `DW_OP_entry_value`,
-`DW_OP_bregN`, and `DW_OP_stack_value` appear in the lists and would need a
-policy as well.
-
-Reproduced with GNU C23 16.2.1, `rv32e`/`ilp32e`, iverilog 13.0, and the
-`OPT_FLAGS` profile in `test-c2hdl-quicksort.sh`.
+Verified with GCC 16.2.0 and binutils 2.47 using both default DWARF5
+`.debug_loclists` and `-gdwarf-4` `.debug_loc`, as well as the default GCC 12
+flow. All native differential runs, local-variable/PC/register assertions, and
+final-RAM comparisons pass. The GCC 16 run completes with matching output and
+memory and `41317 -> 33189` cycles.
 
 ## Resolved hardening issues in IVF-PQ conversion
 

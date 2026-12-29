@@ -806,6 +806,8 @@ static void read_debug_info(const char *path)
     uint32_t location_offset = 0;
     uint32_t function_start = 0;
     uint32_t function_end = UINT32_MAX;
+    uint32_t active_location_offset = 0;
+    int active_location_valid = 0;
     int die_kind = 0;
     int direct_reg = -1;
     int has_list = 0;
@@ -883,11 +885,43 @@ static void read_debug_info(const char *path)
             unsigned long end;
             int reg;
             size_t i;
+            if (strstr(text, "<End of list>")) {
+                active_location_valid = 0;
+                continue;
+            }
+            /* binutils 2.47 prints DWARF view-based lists on separate lines:
+             *   00000010 000001c8 (base address)
+             *   00000015 v... views at ... for:
+             *            000001c8 00000208 (DW_OP_reg10 (a0))
+             * The DW_AT_location offset is the base-address entry, or the first
+             * views entry when no base-address entry is present. */
+            if (sscanf(text, "%lx", &offset) == 1 &&
+                (strstr(text, "(base address)") || strstr(text, "views at"))) {
+                for (i = 0; i < c_variable_count; ++i) {
+                    if (c_variables[i].has_location_list &&
+                        c_variables[i].location_offset == (uint32_t)offset) {
+                        active_location_offset = (uint32_t)offset;
+                        active_location_valid = 1;
+                        break;
+                    }
+                }
+                continue;
+            }
             if (sscanf(text, "%lx %lx %lx", &offset, &start, &end) == 3 &&
                 (reg = parse_dwarf_register(text)) >= 0) {
                 for (i = 0; i < c_variable_count; ++i)
                     if (c_variables[i].has_location_list &&
                         c_variables[i].location_offset == (uint32_t)offset)
+                        add_c_location(&c_variables[i], (uint32_t)start,
+                                       (uint32_t)end, reg);
+                continue;
+            }
+            if (active_location_valid &&
+                sscanf(text, "%lx %lx", &start, &end) == 2 &&
+                (reg = parse_dwarf_register(text)) >= 0) {
+                for (i = 0; i < c_variable_count; ++i)
+                    if (c_variables[i].has_location_list &&
+                        c_variables[i].location_offset == active_location_offset)
                         add_c_location(&c_variables[i], (uint32_t)start,
                                        (uint32_t)end, reg);
             }

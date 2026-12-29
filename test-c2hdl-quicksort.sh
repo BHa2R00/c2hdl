@@ -200,8 +200,14 @@ sort_pc = sys.argv[2]
 for mode in ("base", "opt"):
     path = work / mode / "c_model_tb.sv"
     text = path.read_text()
-    if "c_probe_" not in text or "C behavior memory mismatch" not in text:
+    if "C behavior memory mismatch" not in text:
         raise SystemExit("generated testbench has no C-variable behavior checks")
+    # A parameter-only probe set is not enough: optimized locals normally use
+    # location lists, and regressions in that parser must fail this test.
+    for variable in ("q", "r", "p"):
+        probe = "c_probe_quicksort_" + variable
+        if ("reg [31:0] " + probe + ";") not in text:
+            raise SystemExit("missing location-list C probe: " + probe)
     text = re.sub(r"localparam \[PC_BITS-1:0\] PC0 = 'h[0-9A-Fa-f]+;",
                   "localparam [PC_BITS-1:0] PC0 = 'h%s;" % sort_pc, text)
     init = """  mem[0] = 32'h1200; mem[2] = 75; mem[6] = 32'h1100;
