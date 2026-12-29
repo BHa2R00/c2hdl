@@ -18,6 +18,7 @@
 #define MAX_ARGS 8
 #define BODY_CAP 256
 #define REG_COUNT 31
+#define PROBE_NAME_CAP 256
 
 #define INS_MEMORY 1u
 #define INS_CONTROL 2u
@@ -50,9 +51,27 @@ typedef struct {
 } Instruction;
 
 typedef struct {
+    uint32_t start;
+    uint32_t end;
+    int reg;
+} CLocation;
+
+typedef struct {
+    char *function_name;
+    char *name;
+    char probe_name[PROBE_NAME_CAP];
+    uint32_t location_offset;
+    int has_location_list;
+    CLocation *locations;
+    size_t location_count;
+    size_t location_cap;
+} CVariable;
+
+typedef struct {
     const char *input;
     const char *output;
     const char *tb;
+    const char *debug_info;
     const char *top;
     const char *cpu;
     const char *clk;
@@ -75,6 +94,9 @@ static int reg_used[32];
 static int msb = 31;
 static int unmapped_count;
 static size_t scheduled_groups;
+static CVariable *c_variables;
+static size_t c_variable_count;
+static size_t c_variable_cap;
 
 static const char *const reg_names[REG_COUNT] = {
     "ra", "sp", "gp", "tp", "t0", "t1", "t2", "t3",
@@ -657,6 +679,226 @@ static void read_assembly(const Config *cfg)
         for (i = 0; i < ins_count; ++i)
             ins[i].next_pc = i + 1 < ins_count ? ins[i + 1].pc : ins[i].pc + 4;
     }
+}
+
+static void add_c_location(CVariable *variable, uint32_t start, uint32_t end, int reg)
+{
+    CLocation *location;
+    if (reg < 0 || reg >= REG_COUNT || end <= start)
+        return;
+    if (variable->location_count == variable->location_cap) {
+        variable->location_cap = variable->location_cap ? variable->location_cap * 2 : 4;
+        variable->locations = xrealloc(variable->locations,
+                                      variable->location_cap * sizeof(*variable->locations));
+    }
+    location = &variable->locations[variable->location_count++];
+    location->start = start;
+    location->end = end;
+    location->reg = reg;
+}
+
+static void commit_c_variable(int kind, const char *function_name, const char *name,
+                              int reg, int has_list, uint32_t location_offset,
+                              uint32_t function_start, uint32_t function_end)
+{
+    CVariable *variable;
+    if (kind != 2 || !*name || (reg < 0 && !has_list))
+        return;
+    if (c_variable_count == c_variable_cap) {
+        c_variable_cap = c_variable_cap ? c_variable_cap * 2 : 32;
+        c_variables = xrealloc(c_variables, c_variable_cap * sizeof(*c_variables));
+    }
+    variable = &c_variables[c_variable_count++];
+    memset(variable, 0, sizeof(*variable));
+    variable->function_name = xstrdup(function_name);
+    variable->name = xstrdup(name);
+    variable->has_location_list = has_list;
+    variable->location_offset = location_offset;
+    if (reg >= 0 && reg < REG_COUNT)
+        add_c_location(variable, function_start, function_end, reg);
+}
+
+static const char *readelf_value(char *text)
+{
+    char *colon = strrchr(text, ':');
+    return colon ? trim(colon + 1) : trim(text);
+}
+
+static int parse_dwarf_register(const char *text)
+{
+    static const char *const dwarf_names[32] = {
+        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2",
+        "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
+        "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7",
+        "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"
+    };
+    const char *op = strstr(text, "DW_OP_reg");
+    char *end;
+    long value;
+    if (!op)
+        return -1;
+    op += 9;
+    value = strtol(op, &end, 10);
+    if (end == op || value < 1 || value > REG_COUNT)
+        return -1;
+    return register_index(dwarf_names[value], 0);
+}
+
+static int c_variable_usable(const CVariable *variable)
+{
+    size_t i;
+    for (i = 0; i < variable->location_count; ++i)
+        if (reg_used[variable->locations[i].reg])
+            return 1;
+    return 0;
+}
+
+static size_t usable_c_variable_count(void)
+{
+    size_t i;
+    size_t count = 0;
+    for (i = 0; i < c_variable_count; ++i)
+        if (c_variable_usable(&c_variables[i]))
+            ++count;
+    return count;
+}
+
+static void assign_c_probe_names(void)
+{
+    size_t i;
+    size_t j;
+    for (i = 0; i < c_variable_count; ++i) {
+        CVariable *variable = &c_variables[i];
+        char *p;
+        int suffix = 1;
+        (void)snprintf(variable->probe_name, sizeof(variable->probe_name),
+                       "c_probe_%s_%s", variable->function_name, variable->name);
+        for (p = variable->probe_name; *p; ++p)
+            if (!isalnum((unsigned char)*p))
+                *p = '_';
+        for (j = 0; j < i; ++j) {
+            if (streq(variable->probe_name, c_variables[j].probe_name)) {
+                char base[PROBE_NAME_CAP];
+                char suffix_text[16];
+                size_t base_length;
+                size_t suffix_length;
+                copy_string(base, sizeof(base), variable->probe_name);
+                ++suffix;
+                (void)snprintf(suffix_text, sizeof(suffix_text), "_%d", suffix);
+                base_length = strlen(base);
+                suffix_length = strlen(suffix_text);
+                if (base_length + suffix_length >= sizeof(variable->probe_name))
+                    base_length = sizeof(variable->probe_name) - suffix_length - 1;
+                memmove(variable->probe_name, base, base_length);
+                memcpy(variable->probe_name + base_length, suffix_text, suffix_length + 1);
+                j = (size_t)-1;
+            }
+        }
+    }
+}
+
+static void read_debug_info(const char *path)
+{
+    FILE *file = fopen(path, "r");
+    char line[LINE_CAP];
+    char function_name[PROBE_NAME_CAP] = "global";
+    char variable_name[PROBE_NAME_CAP] = "";
+    uint32_t location_offset = 0;
+    uint32_t function_start = 0;
+    uint32_t function_end = UINT32_MAX;
+    int die_kind = 0;
+    int direct_reg = -1;
+    int has_list = 0;
+    if (!file) {
+        fprintf(stderr, "c2hdl: cannot open debug info %s\n", path);
+        exit(1);
+    }
+    while (fgets(line, sizeof(line), file)) {
+        char *text = trim(line);
+        char *attribute;
+        if (strstr(text, "Abbrev Number:") && strstr(text, "DW_TAG_")) {
+            commit_c_variable(die_kind, function_name, variable_name, direct_reg,
+                              has_list, location_offset, function_start, function_end);
+            variable_name[0] = '\0';
+            direct_reg = -1;
+            has_list = 0;
+            location_offset = 0;
+            if (strstr(text, "DW_TAG_subprogram")) {
+                die_kind = 1;
+                function_start = 0;
+                function_end = UINT32_MAX;
+                copy_string(function_name, sizeof(function_name), "anonymous");
+            } else if (strstr(text, "DW_TAG_variable") ||
+                       strstr(text, "DW_TAG_formal_parameter")) {
+                die_kind = 2;
+            } else {
+                die_kind = 0;
+            }
+            continue;
+        }
+        attribute = strstr(text, "DW_AT_name");
+        if (attribute && (die_kind == 1 || die_kind == 2)) {
+            const char *value = readelf_value(attribute);
+            if (die_kind == 1)
+                copy_string(function_name, sizeof(function_name), value);
+            else
+                copy_string(variable_name, sizeof(variable_name), value);
+            continue;
+        }
+        attribute = strstr(text, "DW_AT_low_pc");
+        if (attribute && die_kind == 1) {
+            char *colon = strchr(attribute, ':');
+            if (colon)
+                function_start = (uint32_t)strtoul(colon + 1, NULL, 0);
+            continue;
+        }
+        attribute = strstr(text, "DW_AT_high_pc");
+        if (attribute && die_kind == 1) {
+            char *colon = strchr(attribute, ':');
+            if (colon)
+                function_end = function_start + (uint32_t)strtoul(colon + 1, NULL, 0);
+            continue;
+        }
+        attribute = strstr(text, "DW_AT_location");
+        if (attribute && die_kind == 2) {
+            if (strstr(attribute, "location list")) {
+                char *colon = strchr(attribute, ':');
+                char *end;
+                unsigned long value;
+                if (colon) {
+                    value = strtoul(colon + 1, &end, 0);
+                    if (end != colon + 1) {
+                        location_offset = (uint32_t)value;
+                        has_list = 1;
+                    }
+                }
+            } else {
+                direct_reg = parse_dwarf_register(attribute);
+            }
+            continue;
+        }
+        {
+            unsigned long offset;
+            unsigned long start;
+            unsigned long end;
+            int reg;
+            size_t i;
+            if (sscanf(text, "%lx %lx %lx", &offset, &start, &end) == 3 &&
+                (reg = parse_dwarf_register(text)) >= 0) {
+                for (i = 0; i < c_variable_count; ++i)
+                    if (c_variables[i].has_location_list &&
+                        c_variables[i].location_offset == (uint32_t)offset)
+                        add_c_location(&c_variables[i], (uint32_t)start,
+                                       (uint32_t)end, reg);
+            }
+        }
+    }
+    commit_c_variable(die_kind, function_name, variable_name, direct_reg,
+                      has_list, location_offset, function_start, function_end);
+    if (ferror(file))
+        die("failed while reading debug info");
+    (void)fclose(file);
+    assign_c_probe_names();
 }
 
 static void mark_leaders(void)
@@ -1375,6 +1617,211 @@ static void emit_tb_axi_slave(FILE *out)
     fprintf(out, "  end\nend\n\n");
 }
 
+static void emit_tb_model_body(FILE *out, const char *body)
+{
+    const char *p = body;
+    while (*p) {
+        if (p[0] == '<' && p[1] == '=') {
+            fputc('=', out);
+            p += 2;
+        } else if (isalpha((unsigned char)*p) || *p == '_') {
+            char token[ARG_CAP];
+            size_t length = 0;
+            const char *after;
+            while (isalnum((unsigned char)*p) || *p == '_') {
+                if (length + 1 < sizeof(token))
+                    token[length++] = *p;
+                ++p;
+            }
+            token[length] = '\0';
+            after = p;
+            while (*after == ' ' || *after == '\t')
+                ++after;
+            if (streq(token, "pc"))
+                fprintf(out, after[0] == '<' && after[1] == '=' ?
+                        "c_model_next_pc" : "c_model_pc");
+            else if (streq(token, "zero"))
+                fputs("c_model_zero", out);
+            else if (register_index(token, 0) >= 0)
+                fprintf(out, "c_model_%s", token);
+            else if (streq(token, "LO") || streq(token, "HI"))
+                fprintf(out, "c_model_%s", token);
+            else
+                fputs(token, out);
+        } else {
+            fputc(*p, out);
+            ++p;
+        }
+    }
+}
+
+static void emit_tb_model_instruction(FILE *out, const Instruction *item)
+{
+    int rd;
+    fprintf(out, "    'h%X: begin\n      c_model_next_pc = 'h%X;\n      ",
+            item->pc, item->next_pc);
+    if (!(item->flags & INS_MEMORY)) {
+        emit_tb_model_body(out, item->body);
+        fprintf(out, "\n    end\n");
+        return;
+    }
+    fprintf(out, "c_model_addr = $signed(");
+    emit_tb_model_body(out, item->mem_of);
+    fprintf(out, ") + $signed(");
+    emit_tb_model_body(out, item->mem_base);
+    fprintf(out, ");\n");
+    fprintf(out, "      c_model_index = (c_model_addr - MEM_BASE) >> 2;\n");
+    rd = register_index(item->mem_rd, 0);
+    if (item->mem_load) {
+        fprintf(out, "      c_model_load = c_model_mem[c_model_index] >> (8*c_model_addr[1:0]);\n");
+        if (rd >= 0) {
+            if (item->mem_size == 2)
+                fprintf(out, "      c_model_%s = c_model_load;\n", item->mem_rd);
+            else if (item->mem_size == 1)
+                fprintf(out, streq(item->op, "lhu") ?
+                        "      c_model_%s = {16'b0,c_model_load[15:0]};\n" :
+                        "      c_model_%s = {{16{c_model_load[15]}},c_model_load[15:0]};\n",
+                        item->mem_rd);
+            else
+                fprintf(out, streq(item->op, "lbu") ?
+                        "      c_model_%s = {24'b0,c_model_load[7:0]};\n" :
+                        "      c_model_%s = {{24{c_model_load[7]}},c_model_load[7:0]};\n",
+                        item->mem_rd);
+        }
+    } else if (rd >= 0 || streq(item->mem_rd, "zero")) {
+        fprintf(out, "      c_model_mask = (32'h%s) << (8*c_model_addr[1:0]);\n",
+                item->mem_size == 2 ? "ffffffff" : item->mem_size == 1 ? "0000ffff" : "000000ff");
+        fprintf(out, "      c_model_mem[c_model_index] = (c_model_mem[c_model_index] & ~c_model_mask) | ((c_model_%s << (8*c_model_addr[1:0])) & c_model_mask);\n",
+                item->mem_rd);
+    }
+    fprintf(out, "    end\n");
+}
+
+static void emit_tb_c_probes(FILE *out, int pc_bits)
+{
+    size_t i;
+    size_t j;
+    (void)pc_bits;
+    for (i = 0; i < c_variable_count; ++i) {
+        const CVariable *variable = &c_variables[i];
+        if (!c_variable_usable(variable))
+            continue;
+        fprintf(out, "// C variable %s.%s: DWARF register locations\n",
+                variable->function_name, variable->name);
+        fprintf(out, "reg [31:0] %s;\nreg [31:0] %s_model;\nreg %s_valid;\n",
+                variable->probe_name, variable->probe_name, variable->probe_name);
+        fprintf(out, "always @* begin\n");
+        fprintf(out, "  %s = 0; %s_model = 0; %s_valid = 0;\n",
+                variable->probe_name, variable->probe_name, variable->probe_name);
+        for (j = 0; j < variable->location_count; ++j) {
+            const CLocation *location = &variable->locations[j];
+            const char *reg = reg_names[location->reg];
+            if (!reg_used[location->reg])
+                continue;
+            if (location->start == 0 && location->end == UINT32_MAX)
+                fprintf(out, "  begin\n");
+            else
+                fprintf(out, "  if ((pc >= 32'h%X) && (pc < 32'h%X)) begin\n",
+                        location->start, location->end);
+            fprintf(out, "    %s = dut.%s; %s_model = c_model_%s; %s_valid = 1;\n",
+                    variable->probe_name, reg, variable->probe_name, reg,
+                    variable->probe_name);
+            fprintf(out, "  end\n");
+        }
+        fprintf(out, "end\n\n");
+    }
+}
+
+static void emit_tb_c_model(FILE *out, const Config *cfg, int pc_bits)
+{
+    size_t i;
+    int reg;
+    fprintf(out, "// Independent sequential architectural model for C-variable assertions.\n");
+    fprintf(out, "reg [PC_BITS-1:0] c_model_pc, c_model_next_pc;\n");
+    fprintf(out, "reg [31:0] c_model_addr, c_model_load, c_model_mask;\n");
+    fprintf(out, "reg [31:0] c_model_index;\nreg [31:0] c_model_mem [0:MEM_WORDS-1];\n");
+    fprintf(out, "reg [31:0] c_model_zero, c_model_LO, c_model_HI;\n");
+    for (reg = 0; reg < REG_COUNT; ++reg)
+        fprintf(out, "reg [31:0] c_model_%s;\n", reg_names[reg]);
+    fprintf(out, "reg c_model_initialized = 0;\nreg c_model_do_step;\n");
+    fprintf(out, "reg [PC_BITS-1:0] c_model_entry;\ninteger c_model_init_index;\n\n");
+
+    fprintf(out, "function automatic logic c_model_memory_entry(input logic [%d:0] value);\n",
+            pc_bits - 1);
+    fprintf(out, "  case(value)\n");
+    {
+        size_t first = 0;
+        while (first < ins_count) {
+            size_t last = cfg->optimize ? next_group(first) : first + 1;
+            int memory = 0;
+            for (i = first; i < last; ++i)
+                if (ins[i].flags & INS_MEMORY)
+                    memory = 1;
+            if (memory)
+                fprintf(out, "    'h%X: c_model_memory_entry = 1'b1;\n", ins[first].pc);
+            first = last;
+        }
+    }
+    fprintf(out, "    default: c_model_memory_entry = 1'b0;\n  endcase\nendfunction\n\n");
+
+    fprintf(out, "task automatic c_model_execute(input logic [%d:0] at);\nbegin\n", pc_bits - 1);
+    fprintf(out, "  c_model_pc = at;\n  c_model_next_pc = at + 4;\n  case(at)\n");
+    for (i = 0; i < ins_count; ++i)
+        emit_tb_model_instruction(out, &ins[i]);
+    fprintf(out, "    default: c_model_next_pc = at;\n  endcase\n");
+    fprintf(out, "  c_model_pc = c_model_next_pc;\nend\nendtask\n\n");
+
+    fprintf(out, "task automatic c_model_step(input logic [%d:0] entry);\nbegin\n  case(entry)\n",
+            pc_bits - 1);
+    {
+        size_t first = 0;
+        while (first < ins_count) {
+            size_t last = cfg->optimize ? next_group(first) : first + 1;
+            fprintf(out, "    'h%X: begin\n", ins[first].pc);
+            for (i = first; i < last; ++i)
+                fprintf(out, "      c_model_execute('h%X);\n", ins[i].pc);
+            fprintf(out, "    end\n");
+            first = last;
+        }
+    }
+    fprintf(out, "    default: c_model_pc = entry;\n  endcase\nend\nendtask\n\n");
+    emit_tb_c_probes(out, pc_bits);
+
+    fprintf(out, "always @(posedge clk) begin\n");
+    fprintf(out, "  if (!rstb || !setb) begin\n    c_model_initialized = 0;\n  end\n");
+    fprintf(out, "  else if (!idle) begin\n");
+    fprintf(out, "    c_model_entry = pc;\n");
+    fprintf(out, "    c_model_do_step = !c_model_memory_entry(pc) || (valid && ready);\n");
+    fprintf(out, "    if (!c_model_initialized) begin\n");
+    fprintf(out, "      c_model_pc = pc;\n      c_model_zero = 0; c_model_LO = 0; c_model_HI = 0;\n");
+    for (reg = 0; reg < REG_COUNT; ++reg) {
+        if (reg_used[reg])
+            fprintf(out, "      c_model_%s = dut.%s;\n", reg_names[reg], reg_names[reg]);
+        else
+            fprintf(out, "      c_model_%s = 0;\n", reg_names[reg]);
+    }
+    fprintf(out, "      for (c_model_init_index = 0; c_model_init_index < MEM_WORDS; c_model_init_index = c_model_init_index + 1)\n");
+    fprintf(out, "        c_model_mem[c_model_init_index] = mem[c_model_init_index];\n");
+    fprintf(out, "      c_model_initialized = 1;\n    end\n");
+    fprintf(out, "    #1;\n    if (c_model_do_step) begin\n      c_model_step(c_model_entry);\n      #1; // settle combinational C probes after the reference update\n");
+    fprintf(out, "      assert (pc === c_model_pc) else $fatal(1,\"C behavior PC mismatch at ASM:\\n%%s\", asm_line(c_model_entry));\n");
+    for (reg = 0; reg < REG_COUNT; ++reg)
+        if (reg_used[reg])
+            fprintf(out, "      assert (dut.%s === c_model_%s) else $fatal(1,\"C behavior register %s mismatch at ASM:\\n%%s\", asm_line(c_model_entry));\n",
+                    reg_names[reg], reg_names[reg], reg_names[reg]);
+    for (i = 0; i < c_variable_count; ++i) {
+        const CVariable *variable = &c_variables[i];
+        if (!c_variable_usable(variable))
+            continue;
+        fprintf(out, "      if (%s_valid) begin\n", variable->probe_name);
+        fprintf(out, "        assert (%s === %s_model) else $fatal(1,\"C variable %s.%s mismatch: probe=%%h model=%%h at ASM:\\n%%s\", %s, %s_model, asm_line(c_model_entry));\n",
+                variable->probe_name, variable->probe_name, variable->function_name,
+                variable->name, variable->probe_name, variable->probe_name);
+        fprintf(out, "      end\n");
+    }
+    fprintf(out, "    end\n  end\nend\n\n");
+}
+
 static void emit_testbench(const Config *cfg, int pc_bits)
 {
     FILE *out = fopen(cfg->tb, "w");
@@ -1447,6 +1894,8 @@ static void emit_testbench(const Config *cfg, int pc_bits)
 
     emit_tb_asm_functions(out, cfg, pc_bits);
     emit_tb_parallel_task(out, cfg, pc_bits);
+    if (usable_c_variable_count())
+        emit_tb_c_model(out, cfg, pc_bits);
     fprintf(out, "reg monitor_valid = 0;\nreg monitor_ready = 0;\n");
     fprintf(out, "reg [PC_BITS-1:0] monitor_pc = 0;\n");
     fprintf(out, "reg [31:0] monitor_addr = 0;\nreg [31:0] monitor_wdata = 0;\n");
@@ -1509,6 +1958,11 @@ static void emit_testbench(const Config *cfg, int pc_bits)
     }
     fprintf(out, "  #20 rstb = 1;\n  repeat (3) @(posedge clk);\n  setb = 1;\n");
     fprintf(out, "  wait (idle === 1'b1);\n");
+    if (usable_c_variable_count()) {
+        fprintf(out, "  for (init_index = 0; init_index < MEM_WORDS; init_index = init_index + 1) begin\n");
+        fprintf(out, "    assert (mem[init_index] === c_model_mem[init_index]) else $fatal(1,\"C behavior memory mismatch at word %%0d\", init_index);\n");
+        fprintf(out, "  end\n");
+    }
     fprintf(out, "  $display(\"PASS: %%0d cycles\", cycles);\n  $finish;\nend\n\n");
     fprintf(out, "initial begin\n  repeat (MAX_CYCLES) @(posedge clk);\n");
     fprintf(out, "  assert (idle) else $fatal(1,\"Timeout at ASM:\\n%%s\", asm_line(pc));\n");
@@ -1525,6 +1979,7 @@ static void usage(FILE *out)
     fprintf(out, "  -s FILE       RISC-V objdump -S input (required)\n");
     fprintf(out, "  -o FILE       Verilog output, default stdout\n");
     fprintf(out, "  -tb FILE.sv   generate a testbench with ASM-line assertions\n");
+    fprintf(out, "  --debug-info FILE  readelf info,loc output for C-variable probes/assertions\n");
     fprintf(out, "  -top NAME     module name, default c2hdl\n");
     fprintf(out, "  -t CPU        rv32e, rv32em, rv32i, rv32im, or rv64i\n");
     fprintf(out, "  --no-opt      one instruction per state for differential tests\n");
@@ -1557,6 +2012,7 @@ int main(int argc, char **argv)
     cfg.input = NULL;
     cfg.output = NULL;
     cfg.tb = NULL;
+    cfg.debug_info = NULL;
     cfg.top = "c2hdl";
     cfg.cpu = "rv32e";
     cfg.clk = "clk";
@@ -1575,6 +2031,8 @@ int main(int argc, char **argv)
             cfg.output = option_value(argc, argv, &i);
         else if (streq(argv[i], "-tb"))
             cfg.tb = option_value(argc, argv, &i);
+        else if (streq(argv[i], "--debug-info"))
+            cfg.debug_info = option_value(argc, argv, &i);
         else if (streq(argv[i], "-top"))
             cfg.top = option_value(argc, argv, &i);
         else if (streq(argv[i], "-t"))
@@ -1622,6 +2080,11 @@ int main(int argc, char **argv)
     }
 
     read_assembly(&cfg);
+    if (cfg.debug_info) {
+        read_debug_info(cfg.debug_info);
+        if (cfg.tb && !usable_c_variable_count())
+            fprintf(stderr, "c2hdl: warning: no register-resident C variables found in debug info\n");
+    }
     scheduled_groups = 0;
     if (cfg.optimize) {
         size_t first = 0;

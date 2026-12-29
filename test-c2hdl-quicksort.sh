@@ -18,8 +18,9 @@ fi
 CC=${CC:-"${PREFIX}-gcc"}
 OBJDUMP=${OBJDUMP:-"${PREFIX}-objdump"}
 OBJCOPY=${OBJCOPY:-"${PREFIX}-objcopy"}
+READELF=${READELF:-"${PREFIX}-readelf"}
 
-for tool in "$HOSTCC" "$CC" "$OBJDUMP" "$OBJCOPY" "$IVERILOG" "$VVP" \
+for tool in "$HOSTCC" "$CC" "$OBJDUMP" "$OBJCOPY" "$READELF" "$IVERILOG" "$VVP" \
   hexdump python3; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "missing regression dependency: $tool" >&2
@@ -66,11 +67,14 @@ OPT_FLAGS=(
 "$OBJCOPY" -O binary "$WORK/quicksort.o" "$WORK/quicksort.o.bin"
 hexdump -s 4096 -v -e '/4 "%08x\n"' "$WORK/quicksort.o.bin" \
   > "$WORK/quicksort.o_32.memh"
+"$READELF" --debug-dump=info,loc "$WORK/quicksort.o" > "$WORK/quicksort.debug"
 
 "$C2HDL" --no-opt -g -s "$WORK/quicksort.o.s" -t rv32e \
-  -o "$WORK/base/quicksort.o.v" -top quicksort
+  -o "$WORK/base/quicksort.o.v" -top quicksort \
+  -tb "$WORK/base/c_model_tb.sv" --debug-info "$WORK/quicksort.debug"
 "$C2HDL" --opt -g -s "$WORK/quicksort.o.s" -t rv32e \
-  -o "$WORK/opt/quicksort.o.v" -top quicksort
+  -o "$WORK/opt/quicksort.o.v" -top quicksort \
+  -tb "$WORK/opt/c_model_tb.sv" --debug-info "$WORK/quicksort.debug"
 cp "$WORK/quicksort.o_32.memh" "$WORK/base/"
 cp "$WORK/quicksort.o_32.memh" "$WORK/opt/"
 
@@ -182,6 +186,39 @@ if any(signed[index] > signed[index + 1] for index in range(74)):
     raise SystemExit("quicksort output is not sorted as signed 32-bit data")
 print("quicksort sorted-array check: PASS (75 distinct signed values)")
 PY
+
+# Also run the generated testbenches themselves.  Their DWARF probes and
+# sequential reference model check every committed register, valid C-variable
+# location, PC transition, and final memory word during the same full sort.
+python3 - "$WORK" "$sort_pc" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+work = Path(sys.argv[1])
+sort_pc = sys.argv[2]
+for mode in ("base", "opt"):
+    path = work / mode / "c_model_tb.sv"
+    text = path.read_text()
+    if "c_probe_" not in text or "C behavior memory mismatch" not in text:
+        raise SystemExit("generated testbench has no C-variable behavior checks")
+    text = re.sub(r"localparam \[PC_BITS-1:0\] PC0 = 'h[0-9A-Fa-f]+;",
+                  "localparam [PC_BITS-1:0] PC0 = 'h%s;" % sort_pc, text)
+    init = """  mem[0] = 32'h1200; mem[2] = 75; mem[6] = 32'h1100;
+  for (init_index = 0; init_index < 75; init_index = init_index + 1)
+    mem[128 + init_index] = 32'h9e3779b9 * (init_index + 1);
+"""
+    text = text.replace("  pc0 = PC0;", init + "  pc0 = PC0;")
+    path.write_text(text)
+PY
+for mode in base opt; do
+  echo "=== quicksort: C probe/reference assertions $mode"
+  (cd "$WORK/$mode" && "$IVERILOG" -g2012 -s quicksort_tb \
+    -o c_model_sim.vvp c_model_tb.sv && \
+    timeout "${TIMEOUT}s" "$VVP" c_model_sim.vvp) \
+    > "$WORK/$mode.c_model.log" 2>&1
+done
+echo "PASS quicksort C probes: PC, registers, variables, and final RAM match"
 
 base_cycles=$(sed -n 's/.*C2HDL_CYCLES=//p' "$WORK/base.log" | tail -1)
 opt_cycles=$(sed -n 's/.*C2HDL_CYCLES=//p' "$WORK/opt.log" | tail -1)

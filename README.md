@@ -127,20 +127,70 @@ the original one-instruction-per-state FSM for differential regression:
 
 ### C-only quicksort semantic regression
 
-Run the standalone C converter through a complete quicksort differential test:
+#### Local AI / developer runbook
 
-<pre>
-bash test-c2hdl-quicksort.sh
-# Optional: BUILD_DIR=/tmp/c2hdl-quicksort TIMEOUT=180 bash test-c2hdl-quicksort.sh
-</pre>
+Run all commands from the repository root. No Lisp implementation or SBCL is
+used.
+
+1. Install a host C compiler, RISC-V GCC/binutils (including readelf),
+   iverilog/vvp, hexdump, and Python 3. For example, on Debian/Ubuntu:
+
+   <pre>
+   apt-get install build-essential python3 iverilog bsdmainutils \
+     gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu
+   </pre>
+
+   The script prefers `riscv32-linux-gnu-*` when available and otherwise uses
+   `riscv64-linux-gnu-*`. Override `RISCV_PREFIX`, `CC`, `OBJDUMP`, `OBJCOPY`,
+   `READELF`, `HOSTCC`, `IVERILOG`, or `VVP` for a different installation.
+
+2. Run the complete regression. A custom build directory makes the artifacts
+   easier to inspect; `TIMEOUT` is the wall-clock limit in seconds for each vvp
+   run.
+
+   <pre>
+   BUILD_DIR=/tmp/c2hdl-quicksort TIMEOUT=180 bash test-c2hdl-quicksort.sh
+   </pre>
+
+3. Require a zero exit status and the following success lines (cycle counts can
+   vary with the compiler version):
+
+   <pre>
+   quicksort sorted-array check: PASS (75 distinct signed values)
+   PASS quicksort C probes: PC, registers, variables, and final RAM match
+   PASS quicksort C ILP: cycles ... -> ...; output and final RAM match
+   </pre>
+
+   Any PC/register/C-variable assertion, final-memory mismatch, timeout, or HDL
+   compile failure makes the script stop immediately with a nonzero status.
+
+4. Inspect `$BUILD_DIR/work` when debugging. `base.log` and `opt.log` are the
+   push/sort/pop differential runs; `base.c_model.log` and `opt.c_model.log`
+   are the generated-testbench behavior-assertion runs. Each directory also
+   contains `quicksort.o.v`, `c_model_tb.sv`, `final.memh`, and the compiled vvp
+   image. The common ELF, disassembly, and readelf output are directly under
+   `$BUILD_DIR/work` as `quicksort.o`, `quicksort.o.s`, and `quicksort.debug`.
+
+5. To inspect C probes in a waveform after the regression, rerun the optimized
+   generated testbench with `FST` enabled:
+
+   <pre>
+   cd /tmp/c2hdl-quicksort/work/opt
+   iverilog -g2012 -DFST -s quicksort_tb -o c_model_fst.vvp c_model_tb.sv
+   vvp c_model_fst.vvp
+   </pre>
+
+   Open `quicksort_tb.fst` and search for `c_probe_`. Use `-DFSDB` instead when
+   the simulator provides FSDB PLI support.
 
 The script compiles `example/quicksort.c` once with the ILP-oriented GCC profile,
 then generates both `--no-opt` and `--opt` HDL from that same disassembly. It
 extracts `push_a`, `quicksort`, and `pop_a` entry addresses from the new symbol
 table, runs 75 distinct deterministic input values through push/sort/pop, checks
 the signed sorted result, and compares simulator output and final RAM between
-the two HDL variants. It requires only the host C compiler, a RISC-V GCC/binutils
-toolchain, iverilog/vvp, hexdump, and Python 3; SBCL is not used.
+the two HDL variants. A second pass runs the generated testbenches with DWARF
+C-variable probes and the sequential behavior reference, checking PC, registers,
+valid variable locations, and every final RAM word.
 
 The literal addresses in `example/quicksort.o_tb.sv` belong to the checked-in
 `example/quicksort.o.s`. Do not reuse those literals after recompiling with a
@@ -197,6 +247,37 @@ while `ready=0`, or `valid` failing to clear after `ready`. Optimized
 superstates map back to their complete assembly block, while memory assertions
 identify the specific load or store within that block. The timeout assertion
 also reports the last active assembly block.
+
+### C-variable waveform probes and behavior assertions
+
+Objdump's interleaved C source does not describe variable locations. To enable
+source-named probes, pass the location information for the same ELF object used
+to produce the disassembly:
+
+<pre>
+riscv64-linux-gnu-readelf --debug-dump=info,loc fibonacci.o > fibonacci.debug
+./c2hdl -s fibonacci.o.s -t rv32e -top fibonacci \
+  -o fibonacci.v -tb fibonacci_tb.sv --debug-info fibonacci.debug
+</pre>
+
+For each register-resident variable or formal parameter, the testbench emits
+`c_probe_<function>_<variable>`, a `_valid` signal, and a `_model` reference
+value. DWARF location lists select the register by the current architectural PC;
+a direct register location is restricted to its function's `low_pc/high_pc`
+range. Consequently a reused register is not presented as the same C variable
+outside its valid scope. All probes are inside the existing `FST`/`FSDB`
+`$dumpvars(0, ...)` hierarchy, so no additional waveform setup is needed.
+
+With these probes enabled, the testbench also contains an independent sequential
+architectural reference state. At each non-memory commit it executes the original
+instruction sequence of the DUT superstate; a memory superstate is committed only
+when `ready` completes. Assertions compare the DUT PC, every used architectural
+register, and each valid C-variable probe against this reference. At idle, every
+reference RAM word must also equal the DUT RAM. This checks the compiled C
+program's architectural behavior without evaluating transient combinational
+values inside a superstate. Variables represented only on the stack, in memory,
+or optimized away have no fabricated register probe; existing memory assertions
+and the final RAM comparison still cover their effects.
 
 Compile the testbench with `-DDEBUG_ASM` to print every entered state and its
 assembly text. Compile with `-DDEBUG_PARALLEL` to print the original instructions
