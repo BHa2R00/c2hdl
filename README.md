@@ -125,6 +125,29 @@ the original one-instruction-per-state FSM for differential regression:
 ./c2hdl --no-opt -s example/fibonacci.o.s -t rv32e -top fibonacci -g -o fibonacci-base.v
 </pre>
 
+### C-only quicksort semantic regression
+
+Run the standalone C converter through a complete quicksort differential test:
+
+<pre>
+bash test-c2hdl-quicksort.sh
+# Optional: BUILD_DIR=/tmp/c2hdl-quicksort TIMEOUT=180 bash test-c2hdl-quicksort.sh
+</pre>
+
+The script compiles `example/quicksort.c` once with the ILP-oriented GCC profile,
+then generates both `--no-opt` and `--opt` HDL from that same disassembly. It
+extracts `push_a`, `quicksort`, and `pop_a` entry addresses from the new symbol
+table, runs 75 distinct deterministic input values through push/sort/pop, checks
+the signed sorted result, and compares simulator output and final RAM between
+the two HDL variants. It requires only the host C compiler, a RISC-V GCC/binutils
+toolchain, iverilog/vvp, hexdump, and Python 3; SBCL is not used.
+
+The literal addresses in `example/quicksort.o_tb.sv` belong to the checked-in
+`example/quicksort.o.s`. Do not reuse those literals after recompiling with a
+different GCC profile: function entries can move, and an invalid `pc0` can leave
+either the optimized or unoptimized FSM waiting forever. This is a testbench
+entry-address issue, not evidence of an ILP superstate failure.
+
 Optimized modules use a dense internal `mealy_state` instead of sparse original
 instruction addresses as case labels. `mealy_state_arch` and `mealy_arch_state`
 translate between dense states and architectural PCs. Direct branches use dense
