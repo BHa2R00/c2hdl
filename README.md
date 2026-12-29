@@ -2,7 +2,7 @@
 convert c to hdl
 
 The current implementation is the standalone ISO C99 program `c2hdl.c`.
-`asm2hdl.lisp`, `mealyopt.lisp`, `test-mealyopt.sh`, and the shell/Lisp driver
+`asm2hdl.lisp`, `ilp.lisp`, `test-ilp.sh`, and the shell/Lisp driver
 `c2hdl.sh` are **deprecated** and retained only for backup and reference. They
 are not removed.
 
@@ -28,7 +28,7 @@ Example:
 **DEPRECATED:** this section documents the backup Lisp flow. Use `c2hdl.c` for
 new development.
 
-`asm2hdl.lisp` maps one RISC-V instruction to one `pc` state. `mealyopt.lisp`
+`asm2hdl.lisp` maps one RISC-V instruction to one `pc` state. `ilp.lisp`
 schedules straight-line instructions into superstates so independent operations
 can be synthesized in parallel and dependent ALU operations become a
 combinational dataflow chain. Each superstate contains at most one memory
@@ -39,13 +39,13 @@ their original simultaneous nonblocking assignments.
 Generate an optimized FSM directly:
 
 <pre>
-./c2hdl.sh -mealyopt -c example/tea.c -o example/tea.o -u tinyenc -u tinydec
+./c2hdl.sh -ilp -c example/tea.c -o example/tea.o -u tinyenc -u tinydec
 </pre>
 
 Or optimize an existing `asm2hdl.lisp` result without changing its module name:
 
 <pre>
-sbcl --script mealyopt.lisp -i example/tea.o.v -o example/tea.opt.v
+sbcl --script ilp.lisp -i example/tea.o.v -o example/tea.opt.v
 </pre>
 
 The optimizer expects `asm2hdl.lisp -g` input so function labels can be retained
@@ -58,8 +58,8 @@ Rebuild all examples from C and run baseline/optimized simulations with final
 memory and output comparison:
 
 <pre>
-bash test-mealyopt.sh
-# Optional: BUILD_DIR=/tmp/c2hdl-test TIMEOUT=180 bash test-mealyopt.sh
+bash test-ilp.sh
+# Optional: BUILD_DIR=/tmp/c2hdl-test TIMEOUT=180 bash test-ilp.sh
 </pre>
 
 The regression script uses `riscv32-linux-gnu-*` when available and otherwise
@@ -214,7 +214,7 @@ complete AXI simulation successfully, and the AXI design passes synthesis checks
 `binarysearch` also completes `--axi --opt` simulation. The legacy examples still
 generate and compile in both modes, and ASan/UBSan checks pass for every input.
 
-`test-mealyopt.sh` strips the `$finish called at <time>` timestamp before
+`test-ilp.sh` strips the `$finish called at <time>` timestamp before
 diffing baseline against optimized logs. The optimized build legitimately
 finishes in fewer cycles, so wall-clock time is expected to differ and is not a
 semantic mismatch.

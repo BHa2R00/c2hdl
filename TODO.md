@@ -1,6 +1,6 @@
 # TODO：为 c2hdl 增加 MSP430 与 ARM 架构支持
 
-本文档是交给本地 AI 的实施与回归验证任务书。目标是扩展**当前 ISO C99 路线** `c2hdl.c` 以及用户使用的 `c2hdl.sh -arch` 接口，而不是给已弃用的 `asm2hdl.lisp` / `mealyopt.lisp` 增加另一套后端。
+本文档是交给本地 AI 的实施与回归验证任务书。目标是扩展**当前 ISO C99 路线** `c2hdl.c` 以及用户使用的 `c2hdl.sh -arch` 接口，而不是给已弃用的 `asm2hdl.lisp` / `ilp.lisp` 增加另一套后端。
 
 当前状态：**仅完成任务规划，尚未实现或验证 MSP430/ARM 支持。**
 
@@ -206,7 +206,7 @@ iverilog -V
 
 ## 7. 回归验证实施
 
-新增当前 C 路线的 `test-arch.sh`（名称可调整），不要继续扩展已弃用的 Lisp `test-mealyopt.sh`。脚本至少支持：
+新增当前 C 路线的 `test-arch.sh`（名称可调整），不要继续扩展已弃用的 Lisp `test-ilp.sh`。脚本至少支持：
 
 ```bash
 bash test-arch.sh rv32

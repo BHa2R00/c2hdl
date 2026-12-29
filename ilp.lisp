@@ -1,5 +1,5 @@
 ;;;; DEPRECATED: retained for backup/reference. Use c2hdl.c for new development.
-;;;; mealyopt.lisp -- basic-block superstate optimizer for asm2hdl.lisp output
+;;;; ilp.lisp -- basic-block superstate optimizer for asm2hdl.lisp output
 ;;;;
 ;;;; The input FSM spends one state on every assembly instruction.  This pass
 ;;;; schedules a straight-line block into one superstate when it has no memory
@@ -7,7 +7,7 @@
 ;;;; dependencies inside a superstate are explicit blocking dataflow.  The
 ;;;; clocked case statement remains the only architectural state boundary.
 ;;;;
-;;;; Usage: sbcl --script mealyopt.lisp -i input.v -o output.v
+;;;; Usage: sbcl --script ilp.lisp -i input.v -o output.v
 
 (require "asdf")
 (require "cl-ppcre")
@@ -96,7 +96,7 @@
                  :link-p (mo-link-p body))
                 instructions))))
     (unless case-seen
-      (error "mealyopt: no asm2hdl case instructions found"))
+      (error "ilp: no asm2hdl case instructions found"))
     (setf instructions (nreverse instructions))
     (loop for rest on instructions
           for instruction = (car rest)
@@ -151,7 +151,7 @@ must observe the same old pc/register values."
                      when (mo-instruction-control-p instruction)
                        do (return))
                (unless group
-                 (error "mealyopt: internal scheduler error at ~A"
+                 (error "ilp: internal scheduler error at ~A"
                         (and remaining (mo-instruction-pc (car remaining)))))
                (push (nreverse group) groups)))
     (setf groups (nreverse groups))
@@ -190,7 +190,7 @@ must observe the same old pc/register values."
       ("^if\\s*\\(\\s*!valid\\s*\\)\\s*begin\\s*(.*)\\s*end\\s*else\\s*if\\s*\\(\\s*valid\\s*&&\\s*!ready\\s*\\)\\s*begin\\s*.*\\s*end\\s*else\\s*if\\s*\\(\\s*valid\\s*&&\\s*ready\\s*\\)\\s*begin\\s*valid\\s*<=\\s*0\\s*;\\s*end\\s*$"
        handshake)
     (return-from mo-memory-issue issue))
-  (error "mealyopt: unsupported memory handshake: ~A" handshake))
+  (error "ilp: unsupported memory handshake: ~A" handshake))
 
 (defun mo-emit-direct-instruction (out instruction &key control)
   (format out "    // original 'h~X" (mo-instruction-pc instruction))
@@ -265,7 +265,7 @@ must observe the same old pc/register values."
 emitted superstate therefore assigns its successor explicitly."
   (if (mo-scan (concatenate 'string "^\\s*" *pc-name* "\\s*<=\\s*\\(\\s*"
                             *pc-name* "\\s*>") line)
-      "      // mealyopt: implicit pc increment moved into each superstate"
+      "      // ilp: implicit pc increment moved into each superstate"
       line))
 
 (defun mo-optimize-lines (lines)
@@ -274,7 +274,7 @@ emitted superstate therefore assigns its successor explicitly."
         (endcase-index (position-if (lambda (line) (mo-scan "^\\s*endcase" line))
                                     lines)))
     (unless (and case-index endcase-index (< case-index endcase-index))
-      (error "mealyopt: cannot locate case(pc) ... endcase"))
+      (error "ilp: cannot locate case(pc) ... endcase"))
     (cl-ppcre:register-groups-bind (name)
         ("^\\s*case\\s*\\(\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\)" (nth case-index lines))
       (setf *pc-name* name))
@@ -291,7 +291,7 @@ emitted superstate therefore assigns its successor explicitly."
          (concatenate 'string
                       (mo-join optimized) (string #\Newline)
                       (with-output-to-string (body)
-                        (format body "// mealyopt: ~D instruction states -> ~D superstates~%"
+                        (format body "// ilp: ~D instruction states -> ~D superstates~%"
                                 (length instructions) (length groups))
                         (loop for group in groups
                               for index from 0
@@ -311,13 +311,13 @@ emitted superstate therefore assigns its successor explicitly."
           (write-string text out))
         (write-string text *standard-output*))
     (format *error-output*
-            "mealyopt: ~D instruction states -> ~D superstates (~D% fewer), max ~D instructions/state, ~D memory superstates~%"
+            "ilp: ~D instruction states -> ~D superstates (~D% fewer), max ~D instructions/state, ~D memory superstates~%"
             instruction-count group-count
             (round (* 100 (- instruction-count group-count)) instruction-count)
             max-group memory-groups)))
 
 (defun mo-usage ()
-  (format t "Usage: sbcl --script mealyopt.lisp -i input.v -o output.v~%")
+  (format t "Usage: sbcl --script ilp.lisp -i input.v -o output.v~%")
   (format t "  -i, -s FILE   asm2hdl-generated Verilog input~%")
   (format t "  -o FILE       optimized Verilog output (default: stdout)~%")
   (format t "  -g            retain original statements as comments~%")

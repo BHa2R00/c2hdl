@@ -5,7 +5,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
-BUILD=${BUILD_DIR:-"$ROOT/.mealyopt-test"}
+BUILD=${BUILD_DIR:-"$ROOT/.ilp-test"}
 SBCL=${SBCL:-sbcl}
 IVERILOG=${IVERILOG:-iverilog}
 VVP=${VVP:-vvp}
@@ -95,14 +95,14 @@ if source.endswith(("helloworld.o_tb.sv", "prime.o_tb.sv")):
 
 # Cumulative active cycles cover all calls in multi-entry testbenches.
 counter = """
-integer mealyopt_cycles = 0;
+integer ilp_cycles = 0;
 always @(posedge clk)
   if (rstb && setb && !idle)
-    mealyopt_cycles = mealyopt_cycles + 1;
+    ilp_cycles = ilp_cycles + 1;
 """
 text = text.replace("initial begin", counter + "\ninitial begin", 1)
-finish = """  $display("MEALYOPT_FINAL pc=%h idle=%b", dut.pc, idle);
-  $display("MEALYOPT_CYCLES=%0d", mealyopt_cycles);
+finish = """  $display("ILP_FINAL pc=%h idle=%b", dut.pc, idle);
+  $display("ILP_CYCLES=%0d", ilp_cycles);
   $writememh("final.memh", u_ram.mem);
   $finish;"""
 text = text.replace("  $finish;", finish, 1)
@@ -158,7 +158,7 @@ run_one() {
   sentinel=$(printf '%X' $((16#$max_pc + 4)))
 
   echo "=== $name: optimize ($(wc -l < "$base/$name.o.v") HDL lines)"
-  "$SBCL" --script "$ROOT/mealyopt.lisp" \
+  "$SBCL" --script "$ROOT/ilp.lisp" \
     -i "$base/$name.o.v" -o "$opt/$name.o.v" > "$work/optimize.log" 2>&1
   cp "$base/$name.o_32.memh" "$opt/$name.o_32.memh"
 
@@ -179,15 +179,15 @@ run_one() {
   # legitimately runs in fewer cycles, so wall-clock time is expected to differ.
   # Everything else (register values, printed results, final pc) must match.
   sed -E 's/\$finish called at [0-9]+ \(1ps\)/$finish called/' \
-      "$work/base.log" | grep -a -v 'MEALYOPT_CYCLES=' > "$work/base.semantic.log"
+      "$work/base.log" | grep -a -v 'ILP_CYCLES=' > "$work/base.semantic.log"
   sed -E 's/\$finish called at [0-9]+ \(1ps\)/$finish called/' \
-      "$work/opt.log" | grep -a -v 'MEALYOPT_CYCLES=' > "$work/opt.semantic.log"
+      "$work/opt.log" | grep -a -v 'ILP_CYCLES=' > "$work/opt.semantic.log"
   diff -u "$work/base.semantic.log" "$work/opt.semantic.log"
   diff -u "$base/final.memh" "$opt/final.memh"
 
   local base_cycles opt_cycles reduction
-  base_cycles=$(sed -n 's/.*MEALYOPT_CYCLES=//p' "$work/base.log" | tail -1)
-  opt_cycles=$(sed -n 's/.*MEALYOPT_CYCLES=//p' "$work/opt.log" | tail -1)
+  base_cycles=$(sed -n 's/.*ILP_CYCLES=//p' "$work/base.log" | tail -1)
+  opt_cycles=$(sed -n 's/.*ILP_CYCLES=//p' "$work/opt.log" | tail -1)
   reduction=$(awk -v b="$base_cycles" -v o="$opt_cycles" \
     'BEGIN { if (b > 0) printf "%.1f", 100*(b-o)/b; else print "0.0" }')
   printf 'PASS %-14s cycles %7d -> %7d (%s%% fewer)\n' \
@@ -202,4 +202,4 @@ fi
 for example in "${EXAMPLES[@]}"; do
   run_one "$example"
 done
-echo "All mealyopt C/HDL regressions passed. Artifacts: $BUILD"
+echo "All ilp C/HDL regressions passed. Artifacts: $BUILD"
