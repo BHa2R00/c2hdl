@@ -497,9 +497,10 @@ static void translate_instruction(Instruction *item)
             set_target(item, a0);
             simple_body(item, "pc <= %s;", target_literal(item, a0, literal), "", "");
         } else if (streq(op, "jalr")) {
-            const char *rd = item->argc >= 3 ? a0 : a1;
-            const char *of = item->argc >= 3 ? a1 : a0;
-            const char *base = item->argc >= 3 ? a2 : a1;
+            const char *rd, *of, *base;
+            if (item->argc >= 3)      { rd = a0; of = a1; base = a2; }
+            else if (item->argc == 2) { rd = a1; of = a0; base = a1; }
+            else                      { rd = a0; of = "0"; base = "ra"; }
             item->flags |= INS_CONTROL | INS_LINK;
             sb_init(&b);
             sb_printf(&b, "pc <= $signed(%s) + $signed(%s); %s <= pc + 4;", of, base, rd);
@@ -1029,9 +1030,10 @@ static void emit_control_instruction(FILE *out, const Instruction *item, int blo
             emit_state_value(out, state_for_pc(item->target));
             fprintf(out, "; %s <= pc + 4;", rd);
         } else {
-            const char *rd = item->argc >= 3 ? item->arg[0] : item->arg[1];
-            const char *of = item->argc >= 3 ? item->arg[1] : item->arg[0];
-            const char *base = item->argc >= 3 ? item->arg[2] : item->arg[1];
+            const char *rd, *of, *base;
+            if (item->argc >= 3)      { rd = item->arg[0]; of = item->arg[1]; base = item->arg[2]; }
+            else if (item->argc == 2) { rd = item->arg[1]; of = item->arg[0]; base = item->arg[1]; }
+            else                      { rd = item->arg[0]; of = "0"; base = "ra"; }
             char expression[2 * ARG_CAP + 32];
             (void)snprintf(expression, sizeof(expression), "$signed(%s) + $signed(%s)", of, base);
             emit_dynamic_state(out, expression, blocking);
