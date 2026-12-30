@@ -1373,8 +1373,14 @@ static void translate_msp430(Instruction *item)
             sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
                       item->mem_of, item->mem_base, byte_form ? 1 : 2);
             sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
-            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; msp_tmp = %s; end",
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; msp_tmp = %s; ",
                       result.s);
+            /* The operation still updates the condition codes, exactly like its
+             * register-destination form. */
+            if (!logical)
+                msp_flag_body(&b, "msp_tmp", "msp_ld", srcbuf.s, src_sign.s,
+                              subtraction);
+            sb_printf(&b, "pc <= 'h%X; end", item->pc + MSP_STEP_PC_BIAS);
             item->body = b.s;
             free(srcbuf.s);
             free(src_sign.s);
@@ -1730,34 +1736,41 @@ static void read_assembly(const Config *cfg)
                 continue;
             translate_instruction(&ins[i]);
             if (ins[i].has_second) {
-                Instruction *step = add_instruction(ins[i].pc + MSP_STEP_PC_BIAS);
+                /* add_instruction() can realloc the array, so every value the
+                 * paired step needs is copied out of the parent first. */
+                Instruction parent = ins[i];
+                Instruction *step = add_instruction(parent.pc + MSP_STEP_PC_BIAS);
                 step->is_second_step = 1;
-                step->parent_pc = ins[i].pc;
-                step->successor_pc = ins[i].next_pc;
-                step->length = ins[i].length;
-                step->next_pc = ins[i].next_pc;
+                step->parent_pc = parent.pc;
+                step->successor_pc = parent.next_pc;
+                step->length = parent.length;
+                step->next_pc = parent.next_pc;
                 copy_string(step->op, OP_CAP, "mov");
-                copy_string(step->comment, ARG_CAP, ins[i].comment);
-                copy_string(step->second_of, ARG_CAP, ins[i].second_of);
-                copy_string(step->second_base, ARG_CAP, ins[i].second_base);
-                copy_string(step->second_wdata, ARG_CAP, ins[i].second_wdata);
+                copy_string(step->comment, ARG_CAP, parent.comment);
+                copy_string(step->second_of, ARG_CAP, parent.second_of);
+                copy_string(step->second_base, ARG_CAP, parent.second_base);
+                copy_string(step->second_wdata, ARG_CAP, parent.second_wdata);
                 /* The paired store is a memory instruction in its own right, so
                  * the memory-issue helper must see its own fields. */
                 step->flags |= INS_MEMORY;
                 step->mem_load = 0;
                 step->mem_write = 1;
-                step->mem_size = ins[i].mem_size;
-                copy_string(step->mem_of, ARG_CAP, ins[i].second_of);
-                copy_string(step->mem_base, ARG_CAP, ins[i].second_base);
+                step->mem_size = parent.mem_size;
+                copy_string(step->mem_of, ARG_CAP, parent.second_of);
+                copy_string(step->mem_base, ARG_CAP, parent.second_base);
                 copy_string(step->mem_rd, ARG_CAP, "msp_tmp");
                 {
                     StrBuf sb2;
                     sb_init(&sb2);
+                    /* No pc assignment in the !valid/!ready branches: leaving pc
+                     * unassigned holds it, whereas 'pc <= pc' here would override
+                     * the successor a later branch assigns. */
                     sb_printf(&sb2, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 1; size <= 2; wdata <= %s; pc <= pc; end ",
                               step->second_of, step->second_base,
                               step->second_wdata[0] ? step->second_wdata : "msp_ld");
                     sb_printf(&sb2, "else if(valid && !ready) begin pc <= pc; end ");
-                    sb_printf(&sb2, "else if(valid && ready) begin valid <= 0; end");
+                    sb_printf(&sb2, "else if(valid && ready) begin valid <= 0; pc <= 'h%X; end",
+                              step->successor_pc);
                     step->body = sb2.s;
                 }
                 mark_register("msp_ld");
@@ -2416,10 +2429,9 @@ static void emit_debug(FILE *out, const Config *cfg, const Instruction *item)
  * appended and the dense state table still maps one PC to one instruction. */
 static void emit_second_step_label(FILE *out, const Instruction *item)
 {
+    /* The body assigns the successor in its ready branch; doing it here as well
+     * would be overridden by the !valid branch's hold. */
     fprintf(out, "'h%08X : begin ", item->pc);
-    /* The paired store resumes at its parent's successor, so the fallthrough is
-     * the parent's next_pc rather than the parent's own length. */
-    fprintf(out, "pc <= 'h%X; ", item->successor_pc);
 }
 
 static void emit_baseline_group(FILE *out, const Config *cfg, size_t first, size_t last)
