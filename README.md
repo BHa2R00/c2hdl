@@ -80,6 +80,10 @@ transaction in both runs because their `main` functions intentionally loop
 forever.
 
 ## example
+### PQIVF multi-architecture assembly analysis
+
+[Standalone HTML report](example/pqivf-arch-analysis.html): static metrics and complete C-source-annotated disassembly for 21 successful cross-compilation targets, with function selection, dual-architecture comparison, search, and raw/clean assembly views. Download the HTML file and open it locally; all data and scripts are embedded, so no server or external assets are required.
+
 ### prime number search
 ![format](https://github.com/BHa2R00/c2hdl/blob/main/example/20260211213441_499x378_scrot.png)
 ![format](https://github.com/BHa2R00/c2hdl/blob/main/example/20260211213225_969x236_scrot.png)
