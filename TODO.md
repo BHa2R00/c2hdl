@@ -2,30 +2,30 @@
 
 本文档是交给本地 AI 的实施与回归验证任务书。目标是扩展**当前 ISO C99 路线** `c2hdl.c` 以及用户使用的 `c2hdl.sh -arch` 接口，而不是给已弃用的 `asm2hdl.lisp` / `ilp.lisp` 增加另一套后端。
 
-当前状态：**部分完成，未达标。** 已合入 `origin/main` 的 `--opt1` 与
-`--mem-base` 更新，并完成 `TargetSpec` 抽象与 MSP430 的部分 lowering；
-ARM 与 m68k 后端、MSP430 `--opt`、`test-arch.sh` 与反压测试均未完成。
+当前状态：**部分完成，未达标。** MSP430 已能跑通 fibonacci benchmark；ARM 与
+m68k 后端尚未实现。
 
-已真实验证（合并后重跑）：
+已真实验证（`next/c2hdl`，合并 `origin/main` 后重跑）：
 - 工具链：`riscv32-unknown-linux-musl`、`msp430-elf`、`arm-none-eabi`、
-  `m68k-unknown-elf` 均为 Gentoo 16.2.1，binutils 2.47，iverilog v13_0。
-- `MSP430` 软件乘法需显式链接
-  `/usr/lib/gcc/msp430-elf/16/430/libmul_none.a` + `libgcc.a`；
-  `__mspabi_mpyi` 不在 libgcc 内。
-- RV32 quicksort：base/opt/opt1 三种模式全部通过，cycles 41317 -> 33189。
-- RV32 layout：base/opt/opt1/axi 全部通过（small=0x1000 large=0x3000）。
-- `mem.ld` 需显式安置 `.note.gnu.build-id`，否则默认 `--build-id` 的
-  binutils 会把孤儿 note 段放进数据窗口并把 `.data` 推出 `__c2hdl_mem_base`。
-- MSP430 fibonacci 的 `--no-opt` 可编译并在 iverilog 下运行。
+  `m68k-unknown-elf`，均 Gentoo 16.2.1，binutils 2.47，iverilog v13_0。
+- RV32 quicksort：base/opt/opt1 全通过，cycles 41317 -> 33189。
+- RV32 layout：base/opt/opt1/axi 全通过（small=0x1000 large=0x3000）。
+- MSP430 fibonacci（`example/fibonacci_msp.c`，16 位类型、有符号 k）：
+  24 条指令全部转换，未知指令数 0；iverilog 仿真得到
+  `a=987 b=1597 c=1597 k=-1`，与本机参考一致，638 cycles。
+- MSP430 软件乘法需显式链接
+  `/usr/lib/gcc/msp430-elf/16/430/libmul_none.a` + `libgcc.a`。
+- `arm-none-eabi` 即 TODO 6.1 指定工具链，本机已装且带 newlib；
+  `arm-unknown-elf` 在 GCC 16 已被上游移除（configure 报
+  `Configuration arm-unknown-elf not supported`），crossdev 无法构建。
 
 明确未完成（不得视为已支持）：
-- MSP430 双访存配对步骤（`mov 2(r12),0(r12)`、`add #-1,6(r10)`）尚未跑通到
-  正确结果值；`--opt` 路径仍会生成错误 HDL。
-- MSP430 结果值尚未与本机参考比对通过。
-- ARM 后端完全未实现。
+- MSP430 只跑过 fibonacci 一个 benchmark；双访存、`movem` 之外的形式、
+  随机 `ready` 反压、`--no-opt`/`--opt` 差分（MSP430 目前两种模式都走扁平
+  状态机，优化器还不理解配对微步骤）、标志定向测试均未做。
+- ARM 后端完全未实现（只有 `arm.ld` 与 `example/fibonacci_arm.c`）。
 - m68k 后端完全未实现。
-- `test-arch.sh`、`--no-opt`/`--opt` 差分、随机 `ready` 反压、标志定向测试均未做。
-- README 支持矩阵未更新。
+- `c2hdl.sh -arch` 与 `test-arch.sh` 未做，README 支持矩阵未更新。
 
 ## 0. 背景、边界与完成标准
 
