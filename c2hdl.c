@@ -3433,10 +3433,18 @@ static void emit_tb_msp_memory(FILE *out)
 {
     fprintf(out, "wire mem_in_range = (addr >= MEM_BASE) && (addr < MEM_BASE + MEM_WORDS*2);\n");
     fprintf(out, "wire [15:0] mem_word_index = (addr - MEM_BASE) >> 1;\n");
+    /* Optional random backpressure.  A stalled transfer is simply not
+     * acknowledged; the monitor asserts the request is unchanged while it
+     * waits, so deasserting the acknowledge exercises that path. */
+    fprintf(out, "integer ready_seed = 1;\n");
+    fprintf(out, "reg msp_stall = 0;\n");
+    fprintf(out, "`ifdef RANDOM_READY\n");
+    fprintf(out, "always @(posedge clk) msp_stall <= ($random(ready_seed) & 3) != 0;\n");
+    fprintf(out, "`endif\n");
     fprintf(out, "always @(posedge clk) begin\n");
     fprintf(out, "  if (!rstb) begin ready <= 0; rdata <= 0; end\n");
     fprintf(out, "  else begin\n");
-    fprintf(out, "    ready <= valid && mem_in_range;\n");
+    fprintf(out, "    ready <= valid && mem_in_range && !msp_stall;\n");
     fprintf(out, "    if (valid && mem_in_range) begin\n");
     fprintf(out, "      if (write) begin\n");
     fprintf(out, "        if (size == 1) begin\n");
