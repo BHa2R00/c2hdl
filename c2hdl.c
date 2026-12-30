@@ -21,6 +21,9 @@
 #define MSP_REG_COUNT 20
 #define MSP_OPERAND_MAX 2
 #define ARM_REG_COUNT 16
+#define MSP_REG_COUNT 20
+#define MSP_OPERAND_MAX 2
+#define ARM_REG_COUNT 16
 #define PROBE_NAME_CAP 256
 
 #define INS_MEMORY 1u
@@ -32,6 +35,23 @@ typedef struct {
     size_t len;
     size_t cap;
 } StrBuf;
+
+typedef enum {
+    MSP_OPERAND_NONE = 0, MSP_OPERAND_REGISTER, MSP_OPERAND_IMMEDIATE,
+    MSP_OPERAND_INDIRECT, MSP_OPERAND_INDIRECT_AUTO, MSP_OPERAND_INDEXED,
+    MSP_OPERAND_ABSOLUTE
+} MspOperandKind;
+
+typedef struct {
+    MspOperandKind kind;
+    int reg;
+    char reg_name[ARG_CAP];
+    long long value;
+    int has_value;
+    uint32_t address;
+    int has_address;
+    char text[ARG_CAP];
+} MspOperand;
 
 typedef struct {
     uint32_t pc;
@@ -51,6 +71,31 @@ typedef struct {
     char mem_of[ARG_CAP];
     char mem_base[ARG_CAP];
     char mem_expr[ARG_CAP];
+    /* The objdump trailing comment.  MSP430 carries the resolved absolute branch
+     * target here (";abs 0x21a"), which normalize_args() would drop. */
+    char comment[ARG_CAP];
+    /* A store source that is not a register, e.g. MSP430 "mov #imm, dst". */
+    char mem_wdata[ARG_CAP];
+    /* A pure register side effect completing with the transfer, such as an @Rn+
+     * pointer update.  Built once so both emitter paths agree. */
+    char mem_after[BODY_CAP];
+    MspOperand msp_ops[MSP_OPERAND_MAX];
+    int msp_argc;
+    /* A memory-to-memory move needs two transactions.  The second one is held
+     * here and emitted after the first completes, so a single state never owns
+     * two memory transactions.  Both steps keep this instruction's PC. */
+    char second_of[ARG_CAP];
+    char second_base[ARG_CAP];
+    char second_wdata[ARG_CAP];
+    int has_second;
+    /* The store half is emitted as its own FSM state but keeps the parent's
+     * architectural PC, so the dense state table never maps one PC to two
+     * instructions.  These fields link the pair. */
+    int is_second_step;
+    uint32_t parent_pc;
+    /* Byte length of this instruction.  A call must push the architectural
+     * fallthrough address, and lowering runs before next_pc is assigned. */
+    uint32_t length;
 } Instruction;
 
 typedef struct {
@@ -85,6 +130,8 @@ typedef struct {
     int debug;
     int optimize;
     int axi;
+    int has_entry_pc;
+    uint32_t entry_pc;
 } Config;
 
 /* Target description.  Everything that used to be a hardwired RISC-V constant
@@ -220,6 +267,16 @@ static void copy_string(char *dst, size_t cap, const char *src)
         exit(1);
     }
     memcpy(dst, src, n + 1);
+}
+
+/* Copy [start, end) into a freshly allocated NUL-terminated string. */
+static char *strndup_span(const char *start, const char *end)
+{
+    size_t length = (size_t)(end > start ? end - start : 0);
+    char *out = xmalloc(length + 1);
+    memcpy(out, start, length);
+    out[length] = '\0';
+    return out;
 }
 
 static char *trim(char *s)
@@ -535,9 +592,13 @@ static void memory_body(Instruction *item, const char *rd, const char *of,
     sb_init(&b);
     sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= %d; size <= %d; ",
               of, base, !load, size);
-    if (!load)
-        sb_printf(&b, "wdata <= %s%s; ", rd,
-                  size == 2 ? "" : size == 1 ? "[15:0]" : "[7:0]");
+    if (!load) {
+        if (item->mem_wdata[0])
+            sb_printf(&b, "wdata <= %s; ", item->mem_wdata);
+        else
+            sb_printf(&b, "wdata <= %s%s; ", rd,
+                      size == 2 ? "" : size == 1 ? "[15:0]" : "[7:0]");
+    }
     sb_printf(&b, "pc <= pc; end else if(valid && !ready) begin pc <= pc; end ");
     sb_printf(&b, "else if(valid && ready) begin valid <= 0; end");
     if (load)
@@ -603,8 +664,748 @@ static const char *target_literal(const Instruction *item, const char *fallback,
     return fallback;
 }
 
+/* --------------------------------------------------------------- MSP430
+ * Objdump prints MSP430 two-operand instructions as
+ *
+ *     20c:  add  @r14+,  r12   ;
+ *
+ * with a trailing comment carrying the resolved absolute target for branches
+ * (";abs 0x21a"), the immediate value (";#0x0292") or the constant-generator
+ * hint (";r3 As==11").  Because '#' introduces a genuine immediate operand here,
+ * normalize_args() -- which treats '#' as the start of an objdump comment --
+ * must not be reused for this target.
+ * --------------------------------------------------------------------- */
+static void msp_unsupported(const Instruction *item, const char *reason)
+{
+    if (item)
+        fprintf(stderr, "c2hdl: unsupported MSP430 instruction at %04X: %s -- %s\n",
+                item->pc, item->op, reason);
+    else
+        fprintf(stderr, "c2hdl: unsupported MSP430 operand -- %s\n", reason);
+    exit(1);
+}
+
+static void msp_parse_number(const char *text, long long *value, int *ok)
+{
+    char *end;
+    long long parsed;
+    *ok = 0;
+    parsed = strtoll(text, &end, 0);
+    if (end != text && *end == '\0') {
+        *value = parsed;
+        *ok = 1;
+    }
+}
+
+static void msp_take_operand(const char **cursor, const char *end,
+                             MspOperand *out)
+{
+    const char *p;
+    const char *start;
+    memset(out, 0, sizeof(*out));
+    p = *cursor;
+    while (p < end && isspace((unsigned char)*p))
+        ++p;
+    start = p;
+    if (p >= end) {
+        out->kind = MSP_OPERAND_NONE;
+        return;
+    }
+    if (*p == '$') {
+        /* Relative notation such as "$+4"; the resolved absolute target is in
+         * the trailing comment, so this token carries no operand information. */
+        while (p < end && (isalnum((unsigned char)*p) || *p == '+' || *p == '-'))
+            ++p;
+        if (p == start)
+            ++p;
+        copy_string(out->text, ARG_CAP, strndup_span(start, p));
+        out->kind = MSP_OPERAND_NONE;
+        *cursor = p;
+        return;
+    }
+    if (*p == '#') {
+        ++p;
+        while (p < end && (isalnum((unsigned char)*p) || *p == '-'))
+            ++p;
+        copy_string(out->text, ARG_CAP, strndup_span(start, p));
+        out->kind = MSP_OPERAND_IMMEDIATE;
+        msp_parse_number(out->text + 1, &out->value, &out->has_value);
+        *cursor = p;
+        return;
+    }
+    if (*p == '@') {
+        const char *reg_start;
+        const char *reg_stop;
+        ++p;
+        reg_start = p;
+        while (p < end && isalnum((unsigned char)*p))
+            ++p;
+        reg_stop = p;
+        if (p < end && *p == '+') {
+            out->kind = MSP_OPERAND_INDIRECT_AUTO;
+            ++p;
+        } else {
+            out->kind = MSP_OPERAND_INDIRECT;
+        }
+        copy_string(out->text, ARG_CAP, strndup_span(start, p));
+        /* reg_name holds only the register; the auto-increment '+' is part of
+         * out->kind, so leaving it in the name would emit "r14+" as an lvalue. */
+        copy_string(out->reg_name, ARG_CAP, strndup_span(reg_start, reg_stop));
+        out->reg = register_index(out->reg_name);
+        *cursor = p;
+        return;
+    }
+    if (*p == '&') {
+        ++p;
+        while (p < end && (isalnum((unsigned char)*p) || *p == '_'))
+            ++p;
+        copy_string(out->text, ARG_CAP, strndup_span(start, p));
+        out->kind = MSP_OPERAND_ABSOLUTE;
+        msp_parse_number(out->text + 1, &out->value, &out->has_value);
+        if (out->has_value) {
+            out->address = (uint32_t)out->value;
+            out->has_address = 1;
+        }
+        *cursor = p;
+        return;
+    }
+    while (p < end && (isalnum((unsigned char)*p) || *p == '_' || *p == '.'))
+        ++p;
+    if (p < end && *p == '(') {
+        const char *open = p++;
+        const char *reg_start;
+        const char *reg_end;
+        copy_string(out->text, ARG_CAP, strndup_span(start, open));
+        out->kind = MSP_OPERAND_INDEXED;
+        reg_start = p;
+        while (p < end && isalnum((unsigned char)*p))
+            ++p;
+        reg_end = p;
+        if (p < end && *p == ')')
+            ++p;
+        copy_string(out->reg_name, ARG_CAP, strndup_span(reg_start, reg_end));
+        out->reg = register_index(out->reg_name);
+        msp_parse_number(out->text, &out->value, &out->has_value);
+        *cursor = p;
+        return;
+    }
+    if (p == start)
+        ++p;
+    copy_string(out->text, ARG_CAP, strndup_span(start, p));
+    out->reg = register_index(out->text);
+    if (out->reg >= 0) {
+        out->kind = MSP_OPERAND_REGISTER;
+    } else {
+        out->kind = MSP_OPERAND_ABSOLUTE;
+        msp_parse_number(out->text, &out->value, &out->has_value);
+        if (out->has_value) {
+            out->address = (uint32_t)out->value;
+            out->has_address = 1;
+        }
+    }
+    *cursor = p;
+}
+
+static void parse_msp430_operands(Instruction *item, char *text)
+{
+    const char *cursor = text;
+    const char *end = cursor + strlen(cursor);
+    int index;
+    item->msp_argc = 0;
+    for (index = 0; index < MSP_OPERAND_MAX; ++index) {
+        MspOperand *out = &item->msp_ops[index];
+        const char *before = cursor;
+        while (cursor < end && (*cursor == ',' || isspace((unsigned char)*cursor)))
+            ++cursor;
+        if (cursor >= end)
+            break;
+        msp_take_operand(&cursor, end, out);
+        if (cursor == before)
+            ++cursor;
+        if (out->kind == MSP_OPERAND_NONE) {
+            --index;
+            continue;
+        }
+        ++item->msp_argc;
+    }
+    item->arg[0][0] = '\0';
+    for (index = 0; index < item->msp_argc; ++index) {
+        if (index != 0)
+            strncat(item->arg[0], ",", ARG_CAP - strlen(item->arg[0]) - 1);
+        strncat(item->arg[0], item->msp_ops[index].text,
+                ARG_CAP - strlen(item->arg[0]) - 1);
+    }
+}
+
+static void msp_mark_operands(const Instruction *item)
+{
+    int i;
+    for (i = 0; i < item->msp_argc; ++i) {
+        const MspOperand *op = &item->msp_ops[i];
+        if (op->reg_name[0])
+            mark_register(op->reg_name);
+        if (op->kind == MSP_OPERAND_REGISTER || op->kind == MSP_OPERAND_INDEXED)
+            mark_register(op->text);
+    }
+}
+
+static void msp_mark_internal(const char *name)
+{
+    mark_register(name);
+}
+
+static int msp_operand_is_memory(const MspOperand *op)
+{
+    return op->kind == MSP_OPERAND_INDIRECT ||
+           op->kind == MSP_OPERAND_INDIRECT_AUTO ||
+           op->kind == MSP_OPERAND_INDEXED ||
+           op->kind == MSP_OPERAND_ABSOLUTE;
+}
+
+static const char *msp_stack_register(void)
+{
+    return tgt && tgt->stack_register >= 0 && tgt->stack_register < reg_count()
+        ? reg_names[tgt->stack_register]
+        : "r1";
+}
+
+static const char *msp_auto_step(int byte_form)
+{
+    return byte_form ? "1" : "2";
+}
+
+static void msp_effective_address(const MspOperand *op, char of[ARG_CAP],
+                                  char base[ARG_CAP])
+{
+    const char *reg = op->reg_name[0] ? op->reg_name : "r0";
+    switch (op->kind) {
+    case MSP_OPERAND_INDIRECT:
+    case MSP_OPERAND_INDIRECT_AUTO:
+        copy_string(of, ARG_CAP, "0");
+        copy_string(base, ARG_CAP, reg);
+        break;
+    case MSP_OPERAND_INDEXED:
+        if (!op->has_value)
+            msp_unsupported(NULL, "indexed operand without a numeric offset");
+        (void)snprintf(of, ARG_CAP, "%d", (int)op->value);
+        copy_string(base, ARG_CAP, reg);
+        break;
+    case MSP_OPERAND_ABSOLUTE:
+        if (!op->has_address)
+            msp_unsupported(NULL, "absolute operand with an unresolved symbol");
+        (void)snprintf(of, ARG_CAP, "%u", (unsigned)op->address);
+        copy_string(base, ARG_CAP, "0");
+        break;
+    default:
+        msp_unsupported(NULL, "operand is not a memory form");
+        break;
+    }
+}
+
+static void msp_memory_transfer(Instruction *item, const MspOperand *op,
+                                int byte_form, int load, const char *reg_name)
+{
+    char of[ARG_CAP];
+    char base[ARG_CAP];
+    msp_effective_address(op, of, base);
+    item->flags |= INS_MEMORY;
+    item->mem_load = load;
+    item->mem_write = !load;
+    item->mem_size = byte_form ? 1 : 2;
+    copy_string(item->mem_of, ARG_CAP, of);
+    copy_string(item->mem_base, ARG_CAP, base);
+    copy_string(item->mem_rd, ARG_CAP, reg_name);
+    copy_string(item->mem_expr, ARG_CAP,
+                byte_form ? "{{8{1'b0}},rdata_b}" : "rdata_w");
+    item->mem_after[0] = '\0';
+    mark_register(reg_name);
+    mark_register(base);
+    msp_mark_internal(reg_name);
+}
+
+static void msp_operand_expr(const Instruction *item, const MspOperand *op,
+                             StrBuf *b)
+{
+    if (op->kind == MSP_OPERAND_IMMEDIATE) {
+        long long value = op->has_value ? op->value : 0;
+        sb_printf(b, "16'h%04X", (unsigned)(value & 0xFFFF));
+    } else if (op->kind == MSP_OPERAND_REGISTER) {
+        sb_printf(b, "%s", op->text);
+    } else {
+        msp_unsupported(item, "operand needs a register or immediate form");
+    }
+}
+
+static void msp_flag_body(StrBuf *b, const char *result, const char *left,
+                          const char *right, const char *right_sign,
+                          int subtraction)
+{
+    sb_printf(b, "sr_n <= %s[15]; ", result);
+    sb_printf(b, "sr_z <= (%s == 16'd0); ", result);
+    if (subtraction)
+        sb_printf(b, "sr_c <= ($unsigned(%s) >= $unsigned(%s)); ", left, right);
+    else
+        sb_printf(b, "sr_c <= ($unsigned(%s) + $unsigned(%s)) > 16'hffff; ",
+                  left, right);
+    sb_printf(b, "sr_v <= (%s[15] != %s) && (%s[15] != %s[15]); ",
+              left, right_sign, left, result);
+}
+
+static void msp_load_body(Instruction *item, int byte_form, const char *effect)
+{
+    StrBuf b;
+    sb_init(&b);
+    sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; ",
+              item->mem_of, item->mem_base, byte_form ? 1 : 2);
+    sb_printf(&b, "pc <= pc; end else if(valid && !ready) begin pc <= pc; end ");
+    sb_printf(&b, "else if(valid && ready) begin valid <= 0; %s end", effect);
+    if (item->mem_after[0])
+        sb_printf(&b, " if(ready) begin %s end", item->mem_after);
+    item->body = b.s;
+}
+
+static void msp_store_body(Instruction *item, int byte_form)
+{
+    StrBuf b;
+    sb_init(&b);
+    sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 1; size <= %d; ",
+              item->mem_of, item->mem_base, byte_form ? 1 : 2);
+    if (item->mem_wdata[0])
+        sb_printf(&b, "wdata <= %s; ", item->mem_wdata);
+    else
+        sb_printf(&b, "wdata <= %s; ", item->mem_rd);
+    sb_printf(&b, "pc <= pc; end else if(valid && !ready) begin pc <= pc; end ");
+    sb_printf(&b, "else if(valid && ready) begin valid <= 0; end");
+    if (item->mem_after[0])
+        sb_printf(&b, " if(ready) begin %s end", item->mem_after);
+    item->body = b.s;
+}
+
+static void msp_store_from_register(Instruction *item, const MspOperand *op,
+                                    const char *reg_name, int byte_form)
+{
+    msp_memory_transfer(item, op, byte_form, 0, reg_name);
+    item->mem_wdata[0] = '\0';
+    if (op->kind == MSP_OPERAND_INDIRECT_AUTO)
+        (void)snprintf(item->mem_after, sizeof(item->mem_after), "%s <= %s + %s;",
+                       op->reg_name, op->reg_name, msp_auto_step(byte_form));
+    msp_store_body(item, byte_form);
+}
+
+static void msp_store_immediate(Instruction *item, const MspOperand *op,
+                                const MspOperand *src, int byte_form)
+{
+    char wdata[ARG_CAP];
+    msp_memory_transfer(item, op, byte_form, 0, "r0");
+    (void)snprintf(wdata, sizeof(wdata), "16'h%04X",
+                   (unsigned)(src->has_value ? src->value : 0) &
+                   (byte_form ? 0xFFu : 0xFFFFu));
+    copy_string(item->mem_wdata, ARG_CAP, wdata);
+    msp_store_body(item, byte_form);
+}
+
+static int comment_absolute_target(const char *comment, const char **target)
+{
+    const char *p = comment;
+    while (*p && !(isxdigit((unsigned char)*p) && p[1] == 'x'))
+        ++p;
+    if (!*p)
+        return 0;
+    *target = p;
+    return 1;
+}
+
+static const char *const msp430_cc_names[] = {
+    "jz", "jnz", "jn", "jge", "jl", "jc", "jnc", NULL
+};
+
+static void translate_msp430(Instruction *item)
+{
+    const char *op = item->op;
+    int byte_form = 0;
+    size_t dot;
+    char base_op[OP_CAP];
+    MspOperand *src;
+    MspOperand *dst;
+    StrBuf b;
+    StrBuf result;
+    char literal_buf[32];
+    int subtraction;
+    int logical;
+
+    copy_string(base_op, OP_CAP, op);
+    dot = strlen(op);
+    if (dot > 1 && op[dot - 2] == '.') {
+        byte_form = streq(op + dot - 1, "b");
+        if (streq(op + dot - 1, "w"))
+            byte_form = 0;
+        base_op[dot - 2] = '\0';
+    }
+    op = base_op;
+    src = &item->msp_ops[0];
+    dst = item->msp_argc >= 2 ? &item->msp_ops[1] : NULL;
+
+    if (streq(op, "nop")) {
+        item->body = xstrdup("");
+        return;
+    }
+    if (item->msp_argc < 1 && !streq(op, "ret") && !streq(op, "jmp") &&
+        !op_in(op, msp430_cc_names))
+        msp_unsupported(item, "missing operands");
+    if (item->msp_argc == 1)
+        dst = src;
+
+    if (streq(op, "ret")) {
+        item->flags |= INS_CONTROL | INS_MEMORY;
+        item->mem_load = 1;
+        item->mem_write = 0;
+        item->mem_size = 2;
+        copy_string(item->mem_base, ARG_CAP, msp_stack_register());
+        copy_string(item->mem_of, ARG_CAP, "0");
+        copy_string(item->mem_rd, ARG_CAP, "msp_ret");
+        copy_string(item->mem_expr, ARG_CAP, "rdata_w");
+        msp_mark_internal("msp_ret");
+        mark_register(msp_stack_register());
+        sb_init(&b);
+        sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(0); valid <= 1; write <= 0; size <= 2; ",
+                  msp_stack_register());
+        sb_printf(&b, "pc <= pc; end else if(valid && !ready) begin pc <= pc; end ");
+        sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ret = rdata_w; %s <= %s + 2; pc <= msp_ret; end",
+                  msp_stack_register(), msp_stack_register());
+        item->body = b.s;
+        return;
+    }
+    if (streq(op, "push") || streq(op, "pop")) {
+        int is_push = streq(op, "push");
+        if (!src || src->kind != MSP_OPERAND_REGISTER)
+            msp_unsupported(item, "push/pop needs a register operand");
+        item->flags |= INS_MEMORY;
+        item->mem_load = !is_push;
+        item->mem_write = is_push;
+        item->mem_size = 2;
+        copy_string(item->mem_base, ARG_CAP, msp_stack_register());
+        copy_string(item->mem_of, ARG_CAP, "0");
+        copy_string(item->mem_rd, ARG_CAP, src->text);
+        copy_string(item->mem_expr, ARG_CAP, "rdata_w");
+        mark_register(msp_stack_register());
+        mark_register(src->text);
+        sb_init(&b);
+        sb_printf(&b, "if(!valid) begin ");
+        if (is_push)
+            sb_printf(&b, "%s <= %s - 2; addr = $signed(%s) - $signed(2); ",
+                      msp_stack_register(), msp_stack_register(),
+                      msp_stack_register());
+        else
+            sb_printf(&b, "addr = $signed(%s); ", msp_stack_register());
+        sb_printf(&b, "valid <= 1; write <= %d; size <= 2; ", is_push);
+        if (is_push)
+            sb_printf(&b, "wdata <= %s; ", src->text);
+        sb_printf(&b, "pc <= pc; end else if(valid && !ready) begin pc <= pc; end ");
+        sb_printf(&b, "else if(valid && ready) begin valid <= 0; ");
+        if (!is_push)
+            sb_printf(&b, "%s <= rdata_w; %s <= %s + 2; ", src->text,
+                      msp_stack_register(), msp_stack_register());
+        sb_printf(&b, "end");
+        item->body = b.s;
+        return;
+    }
+    if (streq(op, "clr")) {
+        if (!dst || dst->kind != MSP_OPERAND_REGISTER)
+            msp_unsupported(item, "clr needs a register destination");
+        sb_init(&b);
+        if (byte_form)
+            sb_printf(&b, "%s[7:0] <= 8'd0;", dst->text);
+        else
+            sb_printf(&b, "%s <= 16'd0;", dst->text);
+        item->body = b.s;
+        return;
+    }
+    if (streq(op, "sxt")) {
+        if (!dst || dst->kind != MSP_OPERAND_REGISTER)
+            msp_unsupported(item, "sxt needs a register destination");
+        sb_init(&b);
+        sb_printf(&b, "%s <= {{8{%s[7]}},%s[7:0]};", dst->text, dst->text, dst->text);
+        item->body = b.s;
+        return;
+    }
+    if (streq(op, "rla") || streq(op, "rra") ||
+        streq(op, "rlc") || streq(op, "rrc")) {
+        int left = op[1] == 'l';
+        int through_carry = op[2] == 'c';
+        if (!dst || dst->kind != MSP_OPERAND_REGISTER)
+            msp_unsupported(item, "rotate needs a register destination");
+        sb_init(&b);
+        if (left)
+            sb_printf(&b, "%s <= { %s[14:0], %s };", dst->text, dst->text,
+                      through_carry ? "sr_c" : "1'd0");
+        else
+            sb_printf(&b, "%s <= { %s, %s[15:1] };", dst->text,
+                      through_carry ? "sr_c" : "1'd0", dst->text);
+        sb_printf(&b, "sr_c <= %s; ", dst->text);
+        sb_printf(&b, "sr_n <= %s[15]; sr_z <= (%s == 16'd0);", dst->text, dst->text);
+        item->body = b.s;
+        return;
+    }
+    if (streq(op, "inc") || streq(op, "dec") ||
+        streq(op, "incd") || streq(op, "decd")) {
+        int is_dec = op[1] == 'd';
+        int word_step = streq(op, "incd") || streq(op, "decd");
+        const char *reg;
+        if (!dst || dst->kind != MSP_OPERAND_REGISTER)
+            msp_unsupported(item, "inc/dec needs a register destination");
+        reg = dst->text;
+        sb_init(&b);
+        sb_printf(&b, "%s <= %s %s %s;", reg, reg, is_dec ? "-" : "+",
+                  word_step ? "2" : "1");
+        sb_printf(&b, "sr_n <= %s[15]; sr_z <= (%s == 16'd0); ", reg, reg);
+        if (is_dec)
+            sb_printf(&b, "sr_c <= ($unsigned(%s) > 16'd%s); ", reg,
+                      word_step ? "2" : "1");
+        else
+            sb_printf(&b, "sr_c <= 1'b1; ");
+        item->body = b.s;
+        return;
+    }
+    if (streq(op, "mov")) {
+        if (dst && dst->kind == MSP_OPERAND_REGISTER &&
+            (src->kind == MSP_OPERAND_REGISTER || src->kind == MSP_OPERAND_IMMEDIATE)) {
+            sb_init(&b);
+            if (src->kind == MSP_OPERAND_IMMEDIATE)
+                sb_printf(&b, "%s <= 16'h%04X;", dst->text,
+                          (unsigned)(src->has_value ? src->value : 0) & 0xFFFFu);
+            else if (byte_form)
+                sb_printf(&b, "%s[7:0] <= %s[7:0];", dst->text, src->text);
+            else
+                sb_printf(&b, "%s <= %s;", dst->text, src->text);
+            item->body = b.s;
+            return;
+        }
+        if (dst && dst->kind == MSP_OPERAND_REGISTER && msp_operand_is_memory(src)) {
+            char effect[ARG_CAP * 2];
+            msp_memory_transfer(item, src, byte_form, 1, "msp_ld");
+            if (src->kind == MSP_OPERAND_INDIRECT_AUTO)
+                (void)snprintf(item->mem_after, sizeof(item->mem_after),
+                               "%s <= %s + %s;", src->reg_name, src->reg_name,
+                               msp_auto_step(byte_form));
+            if (byte_form)
+                (void)snprintf(effect, sizeof(effect), "%s[7:0] <= rdata_b;", dst->text);
+            else
+                (void)snprintf(effect, sizeof(effect), "%s <= rdata_w;", dst->text);
+            msp_load_body(item, byte_form, effect);
+            return;
+        }
+        if (src && src->kind == MSP_OPERAND_IMMEDIATE &&
+            dst && msp_operand_is_memory(dst)) {
+            msp_store_immediate(item, dst, src, byte_form);
+            return;
+        }
+        if (src && src->kind == MSP_OPERAND_REGISTER &&
+            dst && msp_operand_is_memory(dst)) {
+            msp_store_from_register(item, dst, src->text, byte_form);
+            return;
+        }
+        if (src && msp_operand_is_memory(src) && dst && msp_operand_is_memory(dst)) {
+            /* Read into the carrier, then store from it.  Each half is its own
+             * memory transaction, so neither state holds two of them, and both
+             * still belong to this architectural PC. */
+            char of[ARG_CAP];
+            char base[ARG_CAP];
+            msp_memory_transfer(item, src, byte_form, 1, "msp_ld");
+            if (src->kind == MSP_OPERAND_INDIRECT_AUTO)
+                (void)snprintf(item->mem_after, sizeof(item->mem_after),
+                               "%s <= %s + %s;", src->reg_name, src->reg_name,
+                               msp_auto_step(byte_form));
+            msp_effective_address(dst, of, base);
+            copy_string(item->second_of, ARG_CAP, of);
+            copy_string(item->second_base, ARG_CAP, base);
+            copy_string(item->second_wdata, ARG_CAP, "msp_ld");
+            item->has_second = 1;
+            sb_init(&b);
+            sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
+                      item->mem_of, item->mem_base, byte_form ? 1 : 2);
+            sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; end");
+            item->body = b.s;
+            return;
+        }
+        msp_unsupported(item, "mov with this operand combination");
+    }
+    if (streq(op, "jmp") || op_in(op, msp430_cc_names) != 0) {
+        const char *target = NULL;
+        item->flags |= INS_CONTROL;
+        if (!comment_absolute_target(item->comment, &target))
+            msp_unsupported(item, "branch without a resolved absolute target");
+        set_target(item, target);
+        sb_init(&b);
+        if (streq(op, "jmp"))
+            sb_printf(&b, "pc <= %s;", target_literal(item, target, literal_buf));
+        else if (streq(op, "jz"))
+            sb_printf(&b, "if(sr_z) pc <= %s;", target_literal(item, target, literal_buf));
+        else if (streq(op, "jnz"))
+            sb_printf(&b, "if(!sr_z) pc <= %s;", target_literal(item, target, literal_buf));
+        else if (streq(op, "jn"))
+            sb_printf(&b, "if(sr_n) pc <= %s;", target_literal(item, target, literal_buf));
+        else if (streq(op, "jge"))
+            sb_printf(&b, "if(sr_n == sr_v) pc <= %s;", target_literal(item, target, literal_buf));
+        else if (streq(op, "jl"))
+            sb_printf(&b, "if(sr_n != sr_v) pc <= %s;", target_literal(item, target, literal_buf));
+        else if (streq(op, "jc"))
+            sb_printf(&b, "if(sr_c) pc <= %s;", target_literal(item, target, literal_buf));
+        else
+            sb_printf(&b, "if(!sr_c) pc <= %s;", target_literal(item, target, literal_buf));
+        item->body = b.s;
+        return;
+    }
+    if (streq(op, "call")) {
+        if (!src || src->kind != MSP_OPERAND_IMMEDIATE || !src->has_value)
+            msp_unsupported(item, "call needs a numeric absolute target");
+        item->flags |= INS_CONTROL | INS_LINK | INS_MEMORY;
+        item->mem_load = 0;
+        item->mem_write = 1;
+        item->mem_size = 2;
+        copy_string(item->mem_base, ARG_CAP, msp_stack_register());
+        copy_string(item->mem_of, ARG_CAP, "-2");
+        copy_string(item->mem_rd, ARG_CAP, "msp_entry");
+        copy_string(item->mem_expr, ARG_CAP, "rdata_w");
+        mark_register("msp_entry");
+        mark_register(msp_stack_register());
+        item->target = (uint32_t)src->value;
+        item->has_target = 1;
+        sb_init(&b);
+        sb_printf(&b, "if(!valid) begin %s <= %s - 2; addr = $signed(%s) - $signed(2); valid <= 1; write <= 1; size <= 2; wdata <= pc + %d; ",
+                  msp_stack_register(), msp_stack_register(), msp_stack_register(),
+                  item->length ? (int)item->length : sentinel_step());
+        sb_printf(&b, "pc <= pc; end else if(valid && !ready) begin pc <= pc; end ");
+        sb_printf(&b, "else if(valid && ready) begin valid <= 0; pc <= %s; end",
+                  target_literal(item, src->text + 1, literal_buf));
+        item->body = b.s;
+        return;
+    }
+    subtraction = streq(op, "sub") || streq(op, "subc");
+    logical = op_in(op, (const char *const[]){"and", "bis", "xor", NULL}) != 0;
+    if (streq(op, "cmp")) {
+        subtraction = 1;
+        logical = 0;
+    }
+    {
+        StrBuf srcbuf;
+        StrBuf src_sign;
+        StrBuf dstbuf;
+        StrBuf effect;
+        int has_effect = 0;
+        int fused_load = 0;
+        sb_init(&srcbuf);
+        sb_init(&src_sign);
+        sb_init(&dstbuf);
+        sb_init(&effect);
+        if (msp_operand_is_memory(src)) {
+            fused_load = 1;
+            msp_memory_transfer(item, src, byte_form, 1, "msp_ld");
+            if (src->kind == MSP_OPERAND_INDIRECT_AUTO) {
+                (void)snprintf(effect.s, BODY_CAP, " %s <= %s + %s;",
+                               src->reg_name, src->reg_name,
+                               msp_auto_step(byte_form));
+                has_effect = 1;
+            }
+            sb_printf(&srcbuf, "%s", "msp_ld");
+            sb_printf(&src_sign, "%s[15]", "msp_ld");
+        } else {
+            msp_operand_expr(item, src, &srcbuf);
+            if (src->kind == MSP_OPERAND_REGISTER)
+                sb_printf(&src_sign, "%s[15]", src->text);
+            else {
+                long long value = src->has_value ? src->value : 0;
+                sb_printf(&src_sign, "1'b%s", (value & 0x8000) ? "1" : "0");
+            }
+        }
+        if (dst && msp_operand_is_memory(dst) &&
+            (src->kind == MSP_OPERAND_REGISTER || src->kind == MSP_OPERAND_IMMEDIATE)) {
+            /* Read the destination, apply the operation, then write it back.
+             * The read and the write are separate memory transactions, so the
+             * pair is split across two microsteps of one architectural PC. */
+            char of[ARG_CAP];
+            char base[ARG_CAP];
+            msp_effective_address(dst, of, base);
+            msp_memory_transfer(item, dst, byte_form, 1, "msp_ld");
+            copy_string(item->second_of, ARG_CAP, of);
+            copy_string(item->second_base, ARG_CAP, base);
+            sb_init(&result);
+            if (streq(op, "add"))
+                sb_printf(&result, "(msp_ld + %s)", srcbuf.s);
+            else if (streq(op, "sub"))
+                sb_printf(&result, "(msp_ld - %s)", srcbuf.s);
+            else
+                msp_unsupported(item, "memory-destination form of this operation");
+            copy_string(item->second_wdata, ARG_CAP, "msp_tmp");
+            item->has_second = 1;
+            sb_init(&b);
+            sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
+                      item->mem_of, item->mem_base, byte_form ? 1 : 2);
+            sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; msp_tmp = %s; end",
+                      result.s);
+            item->body = b.s;
+            free(srcbuf.s);
+            free(src_sign.s);
+            free(dstbuf.s);
+            free(effect.s);
+            free(result.s);
+            return;
+        }
+        if (!dst || dst->kind != MSP_OPERAND_REGISTER)
+            msp_unsupported(item, "destination must be a register");
+        sb_printf(&dstbuf, "%s", dst->text);
+        sb_init(&result);
+        if (streq(op, "cmp") || streq(op, "sub"))
+            sb_printf(&result, "(%s - %s)", dstbuf.s, srcbuf.s);
+        else if (streq(op, "add"))
+            sb_printf(&result, "(%s + %s)", dstbuf.s, srcbuf.s);
+        else if (streq(op, "and"))
+            sb_printf(&result, "(%s & %s)", dstbuf.s, srcbuf.s);
+        else if (streq(op, "bis"))
+            sb_printf(&result, "(%s | %s)", dstbuf.s, srcbuf.s);
+        else if (streq(op, "xor"))
+            sb_printf(&result, "(%s ^ %s)", dstbuf.s, srcbuf.s);
+        else
+            msp_unsupported(item, "unhandled arithmetic mnemonic");
+        msp_mark_internal("msp_tmp");
+        sb_init(&b);
+        if (fused_load) {
+            sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
+                      item->mem_of, item->mem_base, byte_form ? 1 : 2);
+            sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; ");
+        }
+        sb_printf(&b, "msp_tmp = %s; ", result.s);
+        if (!streq(op, "cmp"))
+            sb_printf(&b, "%s <= %s; ", dstbuf.s, result.s);
+        if (!logical && (subtraction || streq(op, "add")))
+            msp_flag_body(&b, "msp_tmp", dstbuf.s, srcbuf.s, src_sign.s,
+                          subtraction);
+        if (fused_load) {
+            if (has_effect)
+                sb_printf(&b, "%s", effect.s);
+            sb_printf(&b, "end");
+        } else if (has_effect) {
+            sb_printf(&b, "if(ready) begin%s end", effect.s);
+        }
+        item->body = b.s;
+        free(srcbuf.s);
+        free(src_sign.s);
+        free(dstbuf.s);
+        free(effect.s);
+        free(result.s);
+        return;
+    }
+    msp_unsupported(item, "mnemonic not modelled by this backend");
+}
+
 static void translate_instruction(Instruction *item)
 {
+    if (target_is_msp430()) {
+        translate_msp430(item);
+        return;
+    }
     static const char *const moves[] = {"mv", "li", "move", NULL};
     static const char *const unary[] = {"not", "neg", "negu", NULL};
     static const char *const binary_names[] = {
@@ -804,6 +1605,8 @@ static void read_assembly(const Config *cfg)
     while (fgets(line, sizeof(line), file)) {
         char *text = trim(line);
         char *semi;
+        const char *pending_comment = NULL;
+        char saved_comment[ARG_CAP];
         const char *after;
         uint32_t address;
         char *p;
@@ -814,8 +1617,15 @@ static void read_assembly(const Config *cfg)
         int i;
 
         semi = strchr(text, ';');
-        if (semi)
+        if (semi && target_is_msp430()) {
+            /* The annotation carries the resolved absolute branch target, the
+             * immediate value or the constant-generator hint. */
+            copy_string(saved_comment, ARG_CAP, trim(semi + 1));
+            pending_comment = saved_comment;
             *semi = '\0';
+        } else if (semi) {
+            *semi = '\0';
+        }
         text = trim(text);
         if (!*text)
             continue;
@@ -839,27 +1649,95 @@ static void read_assembly(const Config *cfg)
         }
         if (!token_len || token_len >= OP_CAP)
             continue;
+        if (ins_count) {
+            /* The previous instruction ends where this one begins, the only
+             * reliable source of its length on a variable-length ISA. */
+            ins[ins_count - 1].length = address - ins[ins_count - 1].pc;
+            ins[ins_count - 1].next_pc = address;
+        }
         item = add_instruction(address);
         memcpy(item->op, token, token_len);
         item->op[token_len] = '\0';
         if (streq(item->op, "ruipc"))
             copy_string(item->op, OP_CAP, "auipc");
         rest = trim(p);
-        normalize_args(item, rest);
-        for (i = 0; i < item->argc; ++i)
-            mark_register(item->arg[i]);
-        translate_instruction(item);
+        if (target_is_msp430()) {
+            if (pending_comment)
+                copy_string(item->comment, ARG_CAP, pending_comment);
+            parse_msp430_operands(item, rest);
+            msp_mark_operands(item);
+        } else {
+            normalize_args(item, rest);
+            for (i = 0; i < item->argc; ++i)
+                mark_register(item->arg[i]);
+            translate_instruction(item);
+        }
     }
     if (ferror(file))
         die("failed while reading assembly");
     (void)fclose(file);
     if (!ins_count)
         die("no objdump instructions found");
-    reg_used[0] = 1; /* idle detection and the return protocol always use ra0. */
+    /* MSP430 lowering waits for the parse pass: a call needs the length of the
+     * following instruction to push the correct fallthrough address. */
+    if (target_is_msp430()) {
+        size_t i;
+        for (i = 0; i < ins_count; ++i) {
+            if (ins[i].is_second_step)
+                continue;
+            translate_instruction(&ins[i]);
+            if (ins[i].has_second) {
+                Instruction *step = add_instruction(ins[i].pc);
+                step->is_second_step = 1;
+                step->parent_pc = ins[i].pc;
+                step->length = ins[i].length;
+                step->next_pc = ins[i].next_pc;
+                copy_string(step->op, OP_CAP, "mov");
+                copy_string(step->comment, ARG_CAP, ins[i].comment);
+                copy_string(step->second_of, ARG_CAP, ins[i].second_of);
+                copy_string(step->second_base, ARG_CAP, ins[i].second_base);
+                copy_string(step->second_wdata, ARG_CAP, ins[i].second_wdata);
+                /* The paired store is a memory instruction in its own right, so
+                 * the memory-issue helper must see its own fields. */
+                step->flags |= INS_MEMORY;
+                step->mem_load = 0;
+                step->mem_write = 1;
+                step->mem_size = ins[i].mem_size;
+                copy_string(step->mem_of, ARG_CAP, ins[i].second_of);
+                copy_string(step->mem_base, ARG_CAP, ins[i].second_base);
+                copy_string(step->mem_rd, ARG_CAP, "msp_tmp");
+                {
+                    StrBuf sb2;
+                    sb_init(&sb2);
+                    sb_printf(&sb2, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 1; size <= 2; wdata <= %s; pc <= pc; end ",
+                              step->second_of, step->second_base,
+                              step->second_wdata[0] ? step->second_wdata : "msp_ld");
+                    sb_printf(&sb2, "else if(valid && !ready) begin pc <= pc; end ");
+                    sb_printf(&sb2, "else if(valid && ready) begin valid <= 0; end");
+                    step->body = sb2.s;
+                }
+                mark_register("msp_ld");
+                /* The second half needs the carrier too, or the register file
+                 * would not declare it. */
+                mark_register("msp_tmp");
+            }
+        }
+        /* Re-derive the sequential addresses now that the paired steps exist. */
+        for (i = 0; i < ins_count; ++i)
+            ins[i].next_pc = ins[i].parent_pc ? ins[i].next_pc
+                                             : ins[i].pc + ins[i].length;
+    }
+    /* Idle detection and the return protocol read this register back. */
+    reg_used[entry_register_index()] = 1;
     {
         size_t i;
-        for (i = 0; i < ins_count; ++i)
-            ins[i].next_pc = i + 1 < ins_count ? ins[i + 1].pc : ins[i].pc + 4;
+        for (i = 0; i < ins_count; ++i) {
+            /* Every earlier instruction already learned its length from the
+             * following address; only the last one needs the sentinel. */
+            if (!ins[i].length)
+                ins[i].length = (uint32_t)sentinel_step();
+            ins[i].next_pc = ins[i].pc + ins[i].length;
+        }
     }
 }
 
@@ -1162,7 +2040,7 @@ static int pc_width(void)
     for (i = 0; i < ins_count; ++i)
         if (ins[i].pc > max_pc)
             max_pc = ins[i].pc;
-    limit = (uint64_t)max_pc + 4;
+    limit = (uint64_t)max_pc + (uint64_t)sentinel_step();
     while (bits < 32 && ((uint64_t)1 << bits) <= limit)
         ++bits;
     return bits;
@@ -1233,9 +2111,12 @@ static void emit_state_mapping(FILE *out, const Config *cfg, int pc_bits)
         ++index;
         first = last;
     }
-    fprintf(out, "      MEALY_SENTINEL: mealy_state_arch = 'h%X;\n", max_pc + 4);
-    fprintf(out, "      MEALY_RETURN: mealy_state_arch = ra0;\n");
-    fprintf(out, "      default: mealy_state_arch = 'h%X;\n", max_pc + 4);
+    fprintf(out, "      MEALY_SENTINEL: mealy_state_arch = 'h%X;\n",
+            max_pc + (uint32_t)sentinel_step());
+    fprintf(out, "      MEALY_RETURN: mealy_state_arch = %s%s;\n",
+            reg_names[entry_register_index()], initial_suffix());
+    fprintf(out, "      default: mealy_state_arch = 'h%X;\n",
+            max_pc + (uint32_t)sentinel_step());
     fprintf(out, "    endcase\n  end\nendfunction\n");
     fprintf(out, "assign %s = mealy_state_arch(mealy_state);\n", cfg->pc);
     fprintf(out, "function [MEALY_STATE_BITS-1:0] mealy_arch_state;\n");
@@ -1249,7 +2130,8 @@ static void emit_state_mapping(FILE *out, const Config *cfg, int pc_bits)
         ++index;
         first = last;
     }
-    fprintf(out, "      'h%X: mealy_arch_state = MEALY_SENTINEL;\n", max_pc + 4);
+    fprintf(out, "      'h%X: mealy_arch_state = MEALY_SENTINEL;\n",
+            max_pc + (uint32_t)sentinel_step());
     fprintf(out, "      default: mealy_arch_state = MEALY_SENTINEL;\n");
     fprintf(out, "    endcase\n  end\nendfunction\n");
 }
@@ -1258,16 +2140,25 @@ static void emit_register_ports(FILE *out, int initial)
 {
     int i;
     for (i = 0; i < reg_count(); ++i)
-        if (reg_used[i])
-            fprintf(out, ", %s%s", reg_names[i], initial ? "0" : "");
+        if (reg_used[i]) {
+            fputs(", ", out);
+            if (initial)
+                emit_initial_port(out, reg_names[i]);
+            else
+                fputs(reg_names[i], out);
+        }
 }
 
 static void emit_initial_registers(FILE *out)
 {
     int i;
-    for (i = 0; i < reg_count(); ++i)
-        if (reg_used[i])
-            fprintf(out, "      %s <= %s0;\n", reg_names[i], reg_names[i]);
+    for (i = 0; i < reg_count(); ++i) {
+        if (!reg_used[i])
+            continue;
+        fprintf(out, "      %s <= ", reg_names[i]);
+        emit_initial_port(out, reg_names[i]);
+        fprintf(out, ";\n");
+    }
 }
 
 static void emit_declared_registers(FILE *out)
@@ -1278,6 +2169,9 @@ static void emit_declared_registers(FILE *out)
         if (reg_used[i])
             fprintf(out, ", %s", reg_names[i]);
     fprintf(out, ";\n");
+    /* The condition codes are one bit each, not data-width registers. */
+    if (target_has_flags())
+        fprintf(out, "reg sr_n, sr_z, sr_c, sr_v;\n");
 }
 
 static void emit_axi_port_list(FILE *out)
@@ -1389,7 +2283,8 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "input [%d:0] ", msb);
     for (i = 0; i < reg_count(); ++i) {
         if (reg_used[i]) {
-            fprintf(out, "%s%s0", first ? "" : ", ", reg_names[i]);
+            fputs(first ? "" : ", ", out);
+            emit_initial_port(out, reg_names[i]);
             first = 0;
         }
     }
@@ -1403,6 +2298,8 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "always@(negedge %s or posedge %s) begin\n", cfg->rstb, cfg->clk);
     fprintf(out, "  if(!%s) begin\n", cfg->rstb);
     fprintf(out, "    zero <= %d'd0;\n", msb + 1);
+    if (target_has_flags())
+        fprintf(out, "    sr_n <= 1'b0; sr_z <= 1'b0; sr_c <= 1'b0; sr_v <= 1'b0;\n");
     fprintf(out, "    %s <= 1;\n", cfg->idle);
     fprintf(out, "    valid <= 0;\n    write <= 0;\n    size <= 0;\n    addr = 0;\n");
     if (cfg->optimize)
@@ -1411,20 +2308,23 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "  else begin\n    zero <= %d'd0;\n", msb + 1);
     fprintf(out, "    if(!%s) begin\n", cfg->setb);
     if (cfg->optimize)
-        fprintf(out, "      mealy_state <= (%s0 == ra0) ? MEALY_RETURN : (%s0 > 'h%X) ? MEALY_SENTINEL : mealy_arch_state(%s0);\n",
-                cfg->pc, cfg->pc, max_pc, cfg->pc);
+        fprintf(out, "      mealy_state <= (%s0 == %s%s) ? MEALY_RETURN : (%s0 > 'h%X) ? MEALY_SENTINEL : mealy_arch_state(%s0);\n",
+                cfg->pc, reg_names[entry_register_index()], initial_suffix(),
+                cfg->pc, max_pc, cfg->pc);
     else
-        fprintf(out, "      %s <= (%s0 > 'h%X) ? 'h%X + 4 : %s0;\n",
-                cfg->pc, cfg->pc, max_pc, max_pc, cfg->pc);
+        fprintf(out, "      %s <= (%s0 > 'h%X) ? 'h%X + %d : %s0;\n",
+                cfg->pc, cfg->pc, max_pc, max_pc, sentinel_step(), cfg->pc);
     emit_initial_registers(out);
     fprintf(out, "      %s <= 0;\n    end\n", cfg->idle);
     fprintf(out, "    else if(!%s) begin\n", cfg->idle);
     if (cfg->optimize)
         fprintf(out, "      // c2hdl: every optimized superstate assigns its successor explicitly\n");
     else
-        fprintf(out, "      %s <= (%s > 'h%X) ? 'h%X + 4 : %s + 4;\n",
-                cfg->pc, cfg->pc, max_pc, max_pc, cfg->pc);
-    fprintf(out, "      if(%s == ra0) %s <= 1;\n", cfg->pc, cfg->idle);
+        fprintf(out, "      %s <= (%s > 'h%X) ? 'h%X + %d : %s + %d;\n",
+                cfg->pc, cfg->pc, max_pc, max_pc, sentinel_step(), cfg->pc,
+                sentinel_step());
+    fprintf(out, "      if(%s == %s%s) %s <= 1;\n", cfg->pc,
+            reg_names[entry_register_index()], initial_suffix(), cfg->idle);
     fprintf(out, cfg->optimize ? "      case(mealy_state)\n" : "      case(%s)\n", cfg->pc);
 }
 
@@ -1467,14 +2367,41 @@ static void emit_debug(FILE *out, const Config *cfg, const Instruction *item)
     fputc('\n', out);
 }
 
+/* The case label of a paired store half.  It shares the parent's architectural
+ * PC but must not collide with the parent's label, so the internal step index is
+ * appended and the dense state table still maps one PC to one instruction. */
+static void emit_second_step_label(FILE *out, const Instruction *item)
+{
+    fprintf(out, "'h%08X_1 : begin ", item->parent_pc);
+    fprintf(out, "%s <= %s + %u; ", "pc", "pc", item->length ? item->length : 0);
+}
+
 static void emit_baseline_group(FILE *out, const Config *cfg, size_t first, size_t last)
 {
     size_t i;
     for (i = first; i < last; ++i) {
         emit_debug(out, cfg, &ins[i]);
+        if (ins[i].is_second_step) {
+            /* The paired store keeps its parent's architectural PC but needs a
+             * label of its own, since two case labels cannot share one value. */
+            emit_second_step_label(out, &ins[i]);
+            /* Built with '=' but emitted as a clocked assignment, exactly like
+             * any other baseline body. */
+            emit_body(out, ins[i].body, 0);
+            fprintf(out, " end\n");
+            continue;
+        }
         fprintf(out, "'h%08X : begin ", ins[i].pc);
-        if (ins[i].next_pc != ins[i].pc + 4)
-            fprintf(out, "%s <= %s + %u; ", cfg->pc, cfg->pc, ins[i].next_pc - ins[i].pc);
+        if (target_is_riscv()) {
+            if (ins[i].next_pc != ins[i].pc + 4)
+                fprintf(out, "%s <= %s + %u; ", cfg->pc, cfg->pc,
+                        ins[i].next_pc - ins[i].pc);
+        } else {
+            /* Instructions are not uniformly four bytes here, so the shared
+             * fallthrough default would be wrong for most states. */
+            fprintf(out, "%s <= %s + %u; ", cfg->pc, cfg->pc,
+                    ins[i].next_pc - ins[i].pc);
+        }
         emit_body(out, ins[i].body, 0);
         fprintf(out, " end\n");
     }
@@ -1489,8 +2416,9 @@ static void emit_next_state(FILE *out, const Instruction *item, int blocking, co
 
 static void emit_dynamic_state(FILE *out, const char *expression, int blocking)
 {
-    fprintf(out, "mealy_state %s ((%s) == ra0) ? MEALY_RETURN : mealy_arch_state(%s);",
-            blocking ? "=" : "<=", expression, expression);
+    fprintf(out, "mealy_state %s ((%s) == %s%s) ? MEALY_RETURN : mealy_arch_state(%s);",
+            blocking ? "=" : "<=", expression,
+            reg_names[entry_register_index()], initial_suffix(), expression);
 }
 
 static void emit_control_instruction(FILE *out, const Instruction *item, int blocking)
@@ -1554,9 +2482,13 @@ static void emit_memory_issue(FILE *out, const Instruction *item, size_t leader_
 {
     fprintf(out, "      addr = $signed(%s) + $signed(%s); valid <= 1; write <= %d; size <= %d; ",
             item->mem_of, item->mem_base, item->mem_write, item->mem_size);
-    if (item->mem_write)
-        fprintf(out, "wdata <= %s%s; ", item->mem_rd,
-                item->mem_size == 2 ? "" : item->mem_size == 1 ? "[15:0]" : "[7:0]");
+    if (item->mem_write) {
+        if (item->mem_wdata[0])
+            fprintf(out, "wdata <= %s; ", item->mem_wdata);
+        else
+            fprintf(out, "wdata <= %s%s; ", item->mem_rd,
+                    item->mem_size == 2 ? "" : item->mem_size == 1 ? "[15:0]" : "[7:0]");
+    }
     fprintf(out, "mealy_state <= ");
     emit_state_value(out, leader_state);
     fprintf(out, ";\n");
@@ -1576,7 +2508,7 @@ static void emit_optimized_group(FILE *out, const Config *cfg, size_t first, siz
         }
     fprintf(out, "// architectural entry 'h%X\n", ins[first].pc);
     fprintf(out, "%lu : begin\n", (unsigned long)group_state);
-    if (ins[first].flags & INS_LINK) {
+    if (ins[first].flags & INS_LINK && !target_is_msp430()) {
         emit_next_state(out, &ins[first], 0, "    ");
         fputs("    ", out);
         emit_control_instruction(out, &ins[first], 0);
@@ -1602,6 +2534,8 @@ static void emit_optimized_group(FILE *out, const Config *cfg, size_t first, siz
         emit_next_state(out, &ins[last - 1], 1, "      ");
     if (ins[memory].mem_load)
         fprintf(out, "      %s = %s;\n", ins[memory].mem_rd, ins[memory].mem_expr);
+    if (ins[memory].mem_after[0])
+        fprintf(out, "      %s\n", ins[memory].mem_after);
     for (i = memory + 1; i < last; ++i)
         emit_pure_instruction(out, cfg, &ins[i]);
     fprintf(out, "    end\nend\n");
@@ -1848,6 +2782,30 @@ static void emit_tb_axi_slave(FILE *out)
     fprintf(out, "  end\nend\n\n");
 }
 
+/* MSP430 addresses bytes over a 16-bit data path, so the testbench RAM cannot
+ * reuse the RISC-V word-indexed model.  size is 1 for a byte access and 2 for a
+ * word access, and the lane offset comes from addr[0]. */
+static void emit_tb_msp_memory(FILE *out)
+{
+    fprintf(out, "wire mem_in_range = (addr >= MEM_BASE) && (addr < MEM_BASE + MEM_WORDS*2);\n");
+    fprintf(out, "wire [15:0] mem_word_index = (addr - MEM_BASE) >> 1;\n");
+    fprintf(out, "always @(posedge clk) begin\n");
+    fprintf(out, "  if (!rstb) begin ready <= 0; rdata <= 0; end\n");
+    fprintf(out, "  else begin\n");
+    fprintf(out, "    ready <= valid && mem_in_range;\n");
+    fprintf(out, "    if (valid && mem_in_range) begin\n");
+    fprintf(out, "      if (write) begin\n");
+    fprintf(out, "        if (size == 1) begin\n");
+    fprintf(out, "          if (addr[0]) mem[mem_word_index][15:8] <= wdata[7:0];\n");
+    fprintf(out, "          else mem[mem_word_index][7:0] <= wdata[7:0];\n");
+    fprintf(out, "        end else mem[mem_word_index] <= wdata[15:0];\n");
+    fprintf(out, "      end else begin\n");
+    fprintf(out, "        if (size == 1) rdata <= {16'd0, addr[0] ? mem[mem_word_index][15:8] : mem[mem_word_index][7:0]};\n");
+    fprintf(out, "        else rdata <= {16'd0, mem[mem_word_index]};\n");
+    fprintf(out, "      end\n");
+    fprintf(out, "    end\n  end\nend\n\n");
+}
+
 static void emit_tb_model_body(FILE *out, const char *body)
 {
     const char *p = body;
@@ -2065,8 +3023,10 @@ static void emit_testbench(const Config *cfg, int pc_bits)
     fprintf(out, "`timescale 1ns/1ps\n`include \"%s\"\n\n", path_basename(cfg->output));
     fprintf(out, "module %s_tb;\n", cfg->top);
     fprintf(out, "localparam PC_BITS = %d;\n", pc_bits);
-    fprintf(out, "localparam [PC_BITS-1:0] PC0 = 'h%X;\n", ins[0].pc);
-    fprintf(out, "localparam [PC_BITS-1:0] RA0 = 'h%X;\n", max_pc + 4);
+    fprintf(out, "localparam [PC_BITS-1:0] PC0 = 'h%X;\n",
+            cfg->has_entry_pc ? cfg->entry_pc : ins[0].pc);
+    fprintf(out, "localparam [PC_BITS-1:0] RA0 = 'h%X;\n",
+            max_pc + (uint32_t)sentinel_step());
     fprintf(out, "localparam [31:0] MEM_BASE = 32'h1000;\n");
     fprintf(out, "localparam integer MEM_WORDS = 1024;\n");
     fprintf(out, "localparam integer MAX_CYCLES = 100000;\n\n");
@@ -2087,7 +3047,7 @@ static void emit_testbench(const Config *cfg, int pc_bits)
     }
     for (i = 0; i < reg_count(); ++i)
         if (reg_used[i])
-            fprintf(out, "reg [31:0] %s0;\n", reg_names[i]);
+            fprintf(out, "reg [31:0] %s%s;\n", reg_names[i], initial_suffix());
     fprintf(out, "\n%s dut (\n", cfg->top);
     fprintf(out, "  .clk(clk), .rstb(rstb), .setb(setb), .idle(idle),\n");
     fprintf(out, "  .pc(pc), .pc0(pc0)");
@@ -2103,14 +3063,19 @@ static void emit_testbench(const Config *cfg, int pc_bits)
     }
     for (i = 0; i < reg_count(); ++i)
         if (reg_used[i])
-            fprintf(out, ",\n  .%s0(%s0)", reg_names[i], reg_names[i]);
+            fprintf(out, ",\n  .%s%s(%s%s)", reg_names[i], initial_suffix(),
+                reg_names[i], initial_suffix());
     fprintf(out, "\n);\n\n");
 
     fprintf(out, "reg [31:0] mem [0:MEM_WORDS-1];\n");
-    fprintf(out, "wire mem_in_range = (addr >= MEM_BASE) && (addr < MEM_BASE + MEM_WORDS*4);\n");
-    if (cfg->axi) {
+    if (target_is_msp430()) {
+        /* Byte-addressed 16-bit data path: the RISC-V word-indexed model would
+         * misalign odd addresses and widen every byte access. */
+        emit_tb_msp_memory(out);
+    } else if (cfg->axi) {
         emit_tb_axi_slave(out);
     } else {
+        fprintf(out, "wire mem_in_range = (addr >= MEM_BASE) && (addr < MEM_BASE + MEM_WORDS*4);\n");
         fprintf(out, "wire [31:0] mem_index = (addr - MEM_BASE) >> 2;\n");
         fprintf(out, "wire [31:0] mem_mask = (size == 2 ? 32'hffffffff : size == 1 ? 32'hffff : 32'hff) << (8*addr[1:0]);\n");
         fprintf(out, "always @(posedge clk) begin\n");
@@ -2178,14 +3143,25 @@ static void emit_testbench(const Config *cfg, int pc_bits)
     for (i = 0; i < reg_count(); ++i) {
         if (!reg_used[i])
             continue;
-        if (i == 0)
-            fprintf(out, "  ra0 = RA0;\n");
-        else if (i == 1)
-            fprintf(out, "  sp0 = MEM_BASE + MEM_WORDS*4 - 4;\n");
-        else if (i == 23)
-            fprintf(out, "  a00 = MEM_BASE;\n");
+        if (i == entry_register_index())
+            fprintf(out, "  %s%s = RA0;\n", reg_names[i], initial_suffix());
+        else if (i == tgt->stack_register)
+            /* The stack top stays word-aligned: every push and call writes a
+             * 16-bit return address on MSP430. */
+            fprintf(out, "  %s%s = MEM_BASE + MEM_WORDS*%d - %d;\n", reg_names[i],
+                    initial_suffix(), target_is_msp430() ? 2 : 4,
+                    target_is_msp430() ? 2 : 4);
+        else if (tgt->argument_register >= 0 && i == tgt->argument_register)
+            fprintf(out, "  %s%s = MEM_BASE;\n", reg_names[i], initial_suffix());
         else
-            fprintf(out, "  %s0 = 0;\n", reg_names[i]);
+            fprintf(out, "  %s%s = 0;\n", reg_names[i], initial_suffix());
+    }
+    if (target_is_msp430()) {
+        /* The entry function is started directly, so it has no caller frame.
+         * Seeding the stack top with the sentinel lets an unmatched ret idle the
+         * machine instead of jumping to whatever the scratch memory held. */
+        fprintf(out, "  mem[(%s%s - MEM_BASE) >> 1] = RA0;\n",
+                reg_names[tgt->stack_register], initial_suffix());
     }
     fprintf(out, "  #20 rstb = 1;\n  repeat (3) @(posedge clk);\n  setb = 1;\n");
     fprintf(out, "  wait (idle === 1'b1);\n");
@@ -2222,6 +3198,7 @@ static void usage(FILE *out)
     fprintf(out, "  -setb NAME    run enable, default setb\n");
     fprintf(out, "  -idle NAME    idle output, default idle\n");
     fprintf(out, "  -pc NAME      state register, default pc\n");
+    fprintf(out, "  -entry ADDR   testbench entry PC, default the lowest address\n");
     fprintf(out, "  -h, --help    show this help\n");
 }
 
@@ -2254,6 +3231,8 @@ int main(int argc, char **argv)
     cfg.debug = 0;
     cfg.optimize = 1;
     cfg.axi = 0;
+    cfg.has_entry_pc = 0;
+    cfg.entry_pc = 0;
 
     for (i = 1; i < argc; ++i) {
         if (streq(argv[i], "-s"))
@@ -2286,6 +3265,20 @@ int main(int argc, char **argv)
             cfg.optimize = 1;
         else if (streq(argv[i], "--axi"))
             cfg.axi = 1;
+        else if (streq(argv[i], "-entry")) {
+            /* The testbench starts here rather than at the lowest address in the
+             * image, because linked libgcc helpers can sort before the entry. */
+            const char *value = option_value(argc, argv, &i);
+            char *end;
+            unsigned long parsed = strtoul(value, &end, 0);
+            if (*value != '\0' && *end == '\0') {
+                cfg.entry_pc = (uint32_t)parsed;
+                cfg.has_entry_pc = 1;
+            } else {
+                fprintf(stderr, "c2hdl: invalid -entry address: %s\n", value);
+                return 2;
+            }
+        }
         else if (streq(argv[i], "-h") || streq(argv[i], "--help")) {
             usage(stdout);
             return 0;
