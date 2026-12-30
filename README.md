@@ -52,6 +52,67 @@ profiles because the generated backends are scalar. For the `-ilp` path,
 `c2hdl.sh` builds the current `c2hdl.c` optimizer with `HOSTCC` (or reuses the
 binary named by `C2HDLC`) instead of invoking deprecated `ilp.lisp`.
 
+### Linker layout for large ILP programs
+
+`mem.ld` places `.text` at address zero and starts the data RAM window at
+`ALIGN(0x1000)` after all code and linker-allocated code-region metadata. Small
+programs therefore retain the original `0x1000` data base. If inlining or loop
+unrolling makes `.text` cross that boundary, the base advances to `0x2000`,
+`0x3000`, and so on instead of overlapping `.rodata`, `.data`, or `.bss`. The
+linker exports the resulting addresses as `__c2hdl_mem_base` and
+`__c2hdl_mem_end`.
+
+`c2hdl.sh` reads `__c2hdl_mem_base` from the ELF symbol table and uses that
+offset for both memh formats and the MIF export; it no longer assumes a fixed
+4096-byte binary prefix. When invoking `c2hdl` directly to generate a
+testbench, pass the same address with `--mem-base` (the default remains
+`0x1000`). For example:
+
+<pre>
+./c2hdl --opt --mem-base 0x2000 -s pqivf.o.s -t rv32e -top pq_hw_infer \
+  -o pqivf.v -tb pqivf_tb.sv
+</pre>
+
+Run the dedicated regression with:
+
+<pre>
+BUILD_DIR=/tmp/c2hdl-layout TIMEOUT=180 bash test-c2hdl-layout.sh
+</pre>
+
+It checks small/large placement, initialized-data and memh offsets, and runs
+`--no-opt`, `--opt`, `--opt1`, and `--axi --opt` simulations for a program whose
+`.text` exceeds the original window.
+
+#### Local AI / developer regression handoff
+
+Run from the repository root with a host C compiler, RISC-V GCC/binutils,
+iverilog/vvp, hexdump, and Python 3 installed. Neither regression uses Lisp or
+SBCL. First run the new linker/layout regression and require a zero exit status
+plus both success lines (the large addresses depend on the compiler version):
+
+<pre>
+BUILD_DIR=/tmp/c2hdl-layout TIMEOUT=180 bash test-c2hdl-layout.sh
+
+PASS linker data window: small=0x1000 large=0x... text_end=0x...
+PASS linker data window: memh offset and native/AXI base/opt/opt1 simulations
+</pre>
+
+Then rerun the existing three-mode semantic regression to check that the linker
+change did not alter conversion behavior:
+
+<pre>
+BUILD_DIR=/tmp/c2hdl-quicksort TIMEOUT=180 bash test-c2hdl-quicksort.sh
+
+PASS quicksort C probes: PC, registers, variables, and final RAM match
+PASS quicksort C ILP: cycles ... -> ...; output and final RAM match
+PASS quicksort C opt1: cycles ... -> ...; output and final RAM match
+</pre>
+
+Any linker overlap, incorrect exported data, missing `MEM_BASE`, HDL compile
+failure, timeout, or behavior mismatch must be treated as a regression. Build
+logs, ELF/map files, memh files, HDL, and testbenches remain under the selected
+`BUILD_DIR` for inspection.
+
 Or optimize an existing `asm2hdl.lisp` result without changing its module name:
 
 <pre>

@@ -65,17 +65,25 @@ OPT_FLAGS=(
   | sed -E 's/jal\s+(0x[0-9a-f]+)/jal\tra,\1/g' \
   > "$WORK/quicksort.o.s"
 "$OBJCOPY" -O binary "$WORK/quicksort.o" "$WORK/quicksort.o.bin"
-hexdump -s 4096 -v -e '/4 "%08x\n"' "$WORK/quicksort.o.bin" \
+MEM_BASE_HEX=$("$OBJDUMP" -t "$WORK/quicksort.o" \
+  | awk '$NF == "__c2hdl_mem_base" { print $1; exit }')
+if [[ ! "$MEM_BASE_HEX" =~ ^[0-9a-fA-F]+$ ]]; then
+  echo "quicksort link did not export __c2hdl_mem_base" >&2
+  exit 1
+fi
+MEM_BASE=$((16#$MEM_BASE_HEX))
+MEM_BASE_HEX=$(printf '%x' "$MEM_BASE")
+hexdump -s "$MEM_BASE" -v -e '/4 "%08x\n"' "$WORK/quicksort.o.bin" \
   > "$WORK/quicksort.o_32.memh"
 LC_ALL=C "$READELF" --debug-dump=info,loc "$WORK/quicksort.o" > "$WORK/quicksort.debug"
 
-"$C2HDL" --no-opt -g -s "$WORK/quicksort.o.s" -t rv32e \
+"$C2HDL" --no-opt --mem-base "0x$MEM_BASE_HEX" -g -s "$WORK/quicksort.o.s" -t rv32e \
   -o "$WORK/base/quicksort.o.v" -top quicksort \
   -tb "$WORK/base/c_model_tb.sv" --debug-info "$WORK/quicksort.debug"
-"$C2HDL" --opt -g -s "$WORK/quicksort.o.s" -t rv32e \
+"$C2HDL" --opt --mem-base "0x$MEM_BASE_HEX" -g -s "$WORK/quicksort.o.s" -t rv32e \
   -o "$WORK/opt/quicksort.o.v" -top quicksort \
   -tb "$WORK/opt/c_model_tb.sv" --debug-info "$WORK/quicksort.debug"
-"$C2HDL" --opt1 -g -s "$WORK/quicksort.o.s" -t rv32e \
+"$C2HDL" --opt1 --mem-base "0x$MEM_BASE_HEX" -g -s "$WORK/quicksort.o.s" -t rv32e \
   -o "$WORK/opt1/quicksort.o.v" -top quicksort \
   -tb "$WORK/opt1/c_model_tb.sv" --debug-info "$WORK/quicksort.debug" \
   2> "$WORK/opt1/convert.log"
@@ -212,7 +220,7 @@ text = text.replace("(base address)", "(基地址)")
 text = text.replace("<End of list>", "<列表结束>")
 open(sys.argv[2], "w", encoding="utf-8").write(text)
 PY
-"$C2HDL" --opt -g -s "$WORK/quicksort.o.s" -t rv32e \
+"$C2HDL" --opt --mem-base "0x$MEM_BASE_HEX" -g -s "$WORK/quicksort.o.s" -t rv32e \
   -o "$WORK/opt/quicksort.o.v" -top quicksort \
   -tb "$WORK/opt/localized_tb.sv" --debug-info "$WORK/quicksort.localized.debug"
 cmp "$WORK/opt/c_model_tb.sv" "$WORK/opt/localized_tb.sv"

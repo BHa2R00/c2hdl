@@ -80,6 +80,7 @@ typedef struct {
     const char *setb;
     const char *idle;
     const char *pc;
+    uint32_t mem_base;
     int debug;
     int optimize;
     int opt1;
@@ -2308,7 +2309,7 @@ static void emit_testbench(const Config *cfg, int pc_bits)
     fprintf(out, "localparam PC_BITS = %d;\n", pc_bits);
     fprintf(out, "localparam [PC_BITS-1:0] PC0 = 'h%X;\n", ins[0].pc);
     fprintf(out, "localparam [PC_BITS-1:0] RA0 = 'h%X;\n", max_pc + 4);
-    fprintf(out, "localparam [31:0] MEM_BASE = 32'h1000;\n");
+    fprintf(out, "localparam [31:0] MEM_BASE = 32'h%X;\n", cfg->mem_base);
     fprintf(out, "localparam integer MEM_WORDS = 1024;\n");
     fprintf(out, "localparam integer MAX_CYCLES = 100000;\n\n");
     fprintf(out, "reg clk = 0;\nalways #5 clk = ~clk;\n");
@@ -2458,6 +2459,7 @@ static void usage(FILE *out)
     fprintf(out, "  --opt         parallel superstates (default)\n");
     fprintf(out, "  --opt1        --opt plus greedy forwarding and dead-write elimination\n");
     fprintf(out, "  --axi         use an AXI4-Lite master for external data RAM\n");
+    fprintf(out, "  --mem-base ADDR  data RAM base for -tb, default 0x1000\n");
     fprintf(out, "  -g            retain instruction comments in HDL\n");
     fprintf(out, "  -clk NAME     clock signal, default clk\n");
     fprintf(out, "  -rstb NAME    active-low reset, default rstb\n");
@@ -2493,6 +2495,7 @@ int main(int argc, char **argv)
     cfg.setb = "setb";
     cfg.idle = "idle";
     cfg.pc = "pc";
+    cfg.mem_base = 0x1000;
     cfg.debug = 0;
     cfg.optimize = 1;
     cfg.opt1 = 0;
@@ -2534,7 +2537,16 @@ int main(int argc, char **argv)
             cfg.opt1 = 1;
         } else if (streq(argv[i], "--axi"))
             cfg.axi = 1;
-        else if (streq(argv[i], "-h") || streq(argv[i], "--help")) {
+        else if (streq(argv[i], "--mem-base")) {
+            const char *text = option_value(argc, argv, &i);
+            long long value;
+            if (!parse_integer(text, &value) || value < 0 ||
+                (unsigned long long)value > UINT32_MAX) {
+                fprintf(stderr, "c2hdl: invalid 32-bit data RAM base: %s\n", text);
+                return 2;
+            }
+            cfg.mem_base = (uint32_t)value;
+        } else if (streq(argv[i], "-h") || streq(argv[i], "--help")) {
             usage(stdout);
             return 0;
         } else {
