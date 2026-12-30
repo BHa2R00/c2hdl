@@ -12,6 +12,9 @@ HOSTCC=${HOSTCC:-cc}
 C2HDLC=${C2HDLC:-./.c2hdl-host}
 C_FILES=()
 LD_ARGS=()
+# Archives must come *after* the objects that reference them, so they are kept
+# apart from the other linker flags.
+POST_LIBS=()
 U_NAMES=()
 OUTPUT_NAME="a.out.v"
 LD_SCRIPT="mem.ld"
@@ -85,6 +88,12 @@ while [[ $# -gt 0 ]]; do
     -o)
       OUTPUT_NAME="$2"
       shift 2
+      ;;
+    *.a|*.o)
+      # An archive or object passed on the command line: hand it to the compiler
+      # unwrapped and after the sources, so its symbols resolve.
+      POST_LIBS+=("$1")
+      shift
       ;;
     *)
       # Any other flags like -L or -T
@@ -186,11 +195,35 @@ $CC \
   -T "$LD_SCRIPT" \
   "${LD_ARGS[@]}" \
   "${C_FILES[@]}" \
+  "${POST_LIBS[@]}" \
   -o "$GCOBJ" || exit 1
-$OBJDUMP -S "$GCOBJ" \
-  | sed -E 's/([0-9a-f]+) </ 0x\1 </g' \
-  | sed -E 's/jal\s+(0x[0-9a-f]+)/jal\tra,\1/g' \
-  | tee "$DUMP"
+# MSP430: GCC emits local CFI labels (.LCFIxx) that land *inside* a multi-byte
+# instruction.  objdump restarts decoding at such a label, dropping the real
+# instruction head (e.g. 'mov #3, 0(r1)' becomes the phantom 'mova @r0, r3').
+# Removing just the .L local symbols with -X keeps the debug info the C probes
+# need while restoring a correct disassembly; RISC-V has fixed 4-byte
+# instructions so a label can never split one.
+if [[ "$ARCH" == "msp430" ]]; then
+  DUMP_SRC="${GCOBJ}.dump.elf"
+  $OBJCOPY -X "$GCOBJ" "$DUMP_SRC" || exit 1
+else
+  DUMP_SRC="$GCOBJ"
+fi
+# -S interleaves source lines, but objdump restarts decoding at each DWARF line
+# table entry.  On MSP430 a line can point *inside* a multi-byte instruction, so
+# -S splits it and drops the head (e.g. "mov #-13, &0x1002" loses its second
+# word).  -d decodes only from symbol boundaries and is complete; the converter
+# does not need the source lines, they only became -g comments in the HDL.
+if [[ "$ARCH" == "msp430" ]]; then
+  $OBJDUMP -d --no-show-raw-insn "$DUMP_SRC" \
+    | sed -E 's/([0-9a-f]+) </ 0x\1 </g' \
+    | tee "$DUMP"
+else
+  $OBJDUMP -S "$DUMP_SRC" \
+    | sed -E 's/([0-9a-f]+) </ 0x\1 </g' \
+    | sed -E 's/jal\s+(0x[0-9a-f]+)/jal\tra,\1/g' \
+    | tee "$DUMP"
+fi
 $OBJCOPY -O binary "$GCOBJ" "${GCOBJ}.bin"
 DATA_BASE_HEX=$("$OBJDUMP" -t "$GCOBJ" | awk '$NF == "__c2hdl_mem_base" { print $1; exit }')
 if [[ ! "$DATA_BASE_HEX" =~ ^[0-9a-fA-F]+$ ]]; then

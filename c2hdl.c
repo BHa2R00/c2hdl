@@ -971,6 +971,19 @@ static void msp_operand_expr(const Instruction *item, const MspOperand *op,
  *
  * The carry sum is widened to 17 bits before comparing: a plain 16-bit add
  * truncates and would make C permanently zero. */
+/* Logical group: N and Z describe the result, V is cleared, C is unchanged. */
+static void msp_flag_logical(StrBuf *b, const char *result, int byte_form)
+{
+    if (byte_form) {
+        sb_printf(b, "sr_n <= %s[7]; ", result);
+        sb_printf(b, "sr_z <= (%s[7:0] == 8'd0); ", result);
+    } else {
+        sb_printf(b, "sr_n <= %s[15]; ", result);
+        sb_printf(b, "sr_z <= (%s == 16'd0); ", result);
+    }
+    sb_printf(b, "sr_v <= 1'b0; ");
+}
+
 static void msp_flag_body_width(StrBuf *b, const char *result, const char *left,
                                 const char *right, const char *right_byte,
                                 const char *right_sign,
@@ -1255,6 +1268,39 @@ static void translate_msp430(Instruction *item)
         int is_dec = op[0] == 'd'; /* "dec"/"decd", not "inc"/"incd" */
         int word_step = streq(op, "incd") || streq(op, "decd");
         const char *reg;
+        if (dst && msp_operand_is_memory(dst)) {
+            /* Memory-destination inc/dec reads the operand, adds or subtracts,
+             * then writes it back: two memory transactions, so it is the same
+             * read/store pairing as a memory-to-memory move. */
+            char of[ARG_CAP];
+            char base[ARG_CAP];
+            msp_effective_address(dst, of, base);
+            msp_memory_transfer(item, dst, byte_form, 1, "msp_ld");
+            copy_string(item->second_of, ARG_CAP, of);
+            copy_string(item->second_base, ARG_CAP, base);
+            copy_string(item->second_wdata, ARG_CAP, "msp_tmp");
+            item->has_second = 1;
+            sb_init(&b);
+            sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
+                      item->mem_of, item->mem_base, byte_form ? 1 : 2);
+            sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; ");
+            sb_printf(&b, "msp_tmp = msp_ld %s %s; ", is_dec ? "-" : "+",
+                      word_step ? "2" : "1");
+            if (byte_form)
+                sb_printf(&b, "msp_tmp = {8'd0, msp_tmp[7:0]}; ");
+            sb_printf(&b, "sr_n <= msp_tmp[15]; sr_z <= (msp_tmp == 16'd0); ");
+            if (is_dec)
+                sb_printf(&b, "sr_c <= ($unsigned(msp_ld) > 16'd%s); ",
+                          word_step ? "2" : "1");
+            else
+                sb_printf(&b, "sr_c <= 1'b1; ");
+            sb_printf(&b, "msp_step <= 1; end");
+            msp_mark_internal("msp_tmp");
+            msp_mark_internal("msp_ld");
+            item->body = b.s;
+            return;
+        }
         if (!dst || dst->kind != MSP_OPERAND_REGISTER)
             msp_unsupported(item, "inc/dec needs a register destination");
         reg = dst->text;
@@ -1410,7 +1456,7 @@ static void translate_msp430(Instruction *item)
     /* addc/subc are add/sub with the carry bit folded into the second operand,
      * so the result expression adds or subtracts sr_c as well. */
     subtraction = streq(op, "sub") || streq(op, "subc");
-    logical = op_in(op, (const char *const[]){"and", "bis", "bic", "xor", NULL}) != 0;
+    logical = op_in(op, (const char *const[]){"and", "bis", "bic", "xor", "bit", NULL}) != 0;
     if (streq(op, "cmp")) {
         subtraction = 1;
         logical = 0;
@@ -1453,6 +1499,35 @@ static void translate_msp430(Instruction *item)
                 sb_printf(&srcbyte, "8'h%02X", (unsigned)(value & 0xFF));
             }
         }
+        if (dst && msp_operand_is_memory(dst) && streq(op, "cmp") &&
+            (src->kind == MSP_OPERAND_REGISTER || src->kind == MSP_OPERAND_IMMEDIATE)) {
+            /* cmp only reads the memory destination: the difference is
+             * discarded, so there is no store half to pair with. */
+            char of[ARG_CAP];
+            char base[ARG_CAP];
+            msp_effective_address(dst, of, base);
+            msp_memory_transfer(item, dst, byte_form, 1, "msp_ld");
+            sb_init(&b);
+            sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
+                      item->mem_of, item->mem_base, byte_form ? 1 : 2);
+            sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; msp_tmp = (msp_ld - %s); ",
+                      srcbuf.s);
+            if (byte_form)
+                sb_printf(&b, "msp_tmp = {8'd0, msp_tmp[7:0]}; ");
+            msp_flag_body_width(&b, "msp_tmp", "msp_ld", srcbuf.s, srcbyte.s,
+                                src_sign.s, 1, byte_form);
+            sb_printf(&b, "pc <= 'h%X; end",
+                      item->length ? item->pc + item->length : item->pc);
+            item->body = b.s;
+            free(srcbuf.s);
+            free(src_sign.s);
+            free(srcbyte.s);
+            free(dstbuf.s);
+            free(effect.s);
+            free(result.s);
+            return;
+        }
         if (dst && msp_operand_is_memory(dst) &&
             (src->kind == MSP_OPERAND_REGISTER || src->kind == MSP_OPERAND_IMMEDIATE)) {
             /* Read the destination, apply the operation, then write it back.
@@ -1487,7 +1562,9 @@ static void translate_msp430(Instruction *item)
                 sb_printf(&b, "msp_tmp = {8'd0, msp_tmp[7:0]}; ");
             /* The operation still updates the condition codes, exactly like its
              * register-destination form. */
-            if (!logical)
+            if (logical)
+                msp_flag_logical(&b, "msp_tmp", byte_form);
+            else
                 msp_flag_body_width(&b, "msp_tmp", "msp_ld", srcbuf.s, srcbyte.s,
                                     src_sign.s, subtraction, byte_form);
             sb_printf(&b, "msp_step <= 1; end");
@@ -1511,7 +1588,8 @@ static void translate_msp430(Instruction *item)
             sb_printf(&result, "(%s + %s)", dstbuf.s, srcbuf.s);
         else if (streq(op, "addc"))
             sb_printf(&result, "(%s + %s + sr_c)", dstbuf.s, srcbuf.s);
-        else if (streq(op, "and"))
+        else if (streq(op, "and") || streq(op, "bit"))
+            /* bit is the test-only form of and. */
             sb_printf(&result, "(%s & %s)", dstbuf.s, srcbuf.s);
         else if (streq(op, "bis"))
             sb_printf(&result, "(%s | %s)", dstbuf.s, srcbuf.s);
@@ -1535,9 +1613,11 @@ static void translate_msp430(Instruction *item)
             /* The byte form clears the high byte, and a bit-select of the
              * parenthesised result above would not be legal Verilog. */
             sb_printf(&b, "msp_tmp = {8'd0, msp_tmp[7:0]}; ");
-        if (!streq(op, "cmp"))
+        if (!streq(op, "cmp") && !streq(op, "bit"))
             sb_printf(&b, "%s <= msp_tmp; ", dstbuf.s);
-        if (!logical && (subtraction || streq(op, "add")))
+        if (logical)
+            msp_flag_logical(&b, "msp_tmp", byte_form);
+        else if (subtraction || streq(op, "add"))
             msp_flag_body_width(&b, "msp_tmp", dstbuf.s, srcbuf.s, srcbyte.s,
                                 src_sign.s, subtraction, byte_form);
         if (fused_load) {
