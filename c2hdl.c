@@ -1230,6 +1230,20 @@ static void translate_msp430(Instruction *item)
         }
         msp_unsupported(item, "mov with this operand combination");
     }
+    if (streq(op, "br")) {
+        /* "br #0x21c" is objdump's spelling of "mov #imm, pc", an unconditional
+         * jump whose target is in the operand rather than a comment.  The
+         * register form is an indirect jump through an architectural PC. */
+        item->flags |= INS_CONTROL;
+        sb_init(&b);
+        if (!src || src->kind != MSP_OPERAND_IMMEDIATE || !src->has_value)
+            msp_unsupported(item, "br needs a numeric immediate target");
+        item->target = (uint32_t)src->value;
+        item->has_target = 1;
+        sb_printf(&b, "pc <= %s;", target_literal(item, NULL, literal_buf));
+        item->body = b.s;
+        return;
+    }
     if (streq(op, "jmp") || op_in(op, msp430_cc_names) != 0) {
         const char *target = NULL;
         item->flags |= INS_CONTROL;
@@ -1578,16 +1592,21 @@ static void translate_instruction(Instruction *item)
     }
 }
 
+/* A raw encoding field.  RISC-V and ARM print it as one long hex token;
+ * MSP430 prints it as space-separated bytes ("2d 4c"), so short even-length
+ * tokens count too. */
 static int all_hex_token(const char *s, size_t n)
 {
     size_t i;
-    if (n < 4)
+    if (n < 2 || (n % 2) != 0)
         return 0;
     for (i = 0; i < n; ++i)
         if (!is_hex(s[i]))
             return 0;
     return 1;
 }
+
+
 
 static void read_assembly(const Config *cfg)
 {
@@ -1640,12 +1659,19 @@ static void read_assembly(const Config *cfg)
         while (*p && !isspace((unsigned char)*p))
             ++p;
         token_len = (size_t)(p - token);
+        /* Skip the encoding field before the mnemonic.  RISC-V and ARM emit it
+         * as one long hex token; MSP430 emits one token per byte, so keep
+         * consuming while the target is MSP430 and the token is still hex. */
         if (all_hex_token(token, token_len)) {
-            p = trim(p);
-            token = p;
-            while (*p && !isspace((unsigned char)*p))
-                ++p;
-            token_len = (size_t)(p - token);
+            for (;;) {
+                p = trim(p);
+                token = p;
+                while (*p && !isspace((unsigned char)*p))
+                    ++p;
+                token_len = (size_t)(p - token);
+                if (!target_is_msp430() || !all_hex_token(token, token_len))
+                    break;
+            }
         }
         if (!token_len || token_len >= OP_CAP)
             continue;
