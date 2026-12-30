@@ -1,24 +1,29 @@
-# TODO：为 c2hdl 增加 MSP430 与 ARM 架构支持
+# TODO：为 c2hdl 增加 MSP430、ARM 与 m68k 架构支持
 
 本文档是交给本地 AI 的实施与回归验证任务书。目标是扩展**当前 ISO C99 路线** `c2hdl.c` 以及用户使用的 `c2hdl.sh -arch` 接口，而不是给已弃用的 `asm2hdl.lisp` / `ilp.lisp` 增加另一套后端。
 
-当前状态：**部分完成，未达标。** 已完成 TargetSpec 抽象与 MSP430 的 `--no-opt`
- lowering；ARM 后端、MSP430 `--opt`、`test-arch.sh` 与反压测试均未完成。
+当前状态：**部分完成，未达标。** 已合入 `origin/main` 的 `--opt1` 与
+`--mem-base` 更新，并完成 `TargetSpec` 抽象与 MSP430 的部分 lowering；
+ARM 与 m68k 后端、MSP430 `--opt`、`test-arch.sh` 与反压测试均未完成。
 
-已真实验证：
-- 工具链：`arm-unknown-linux-gnueabi-gcc`、`msp430-elf-gcc`（均 Gentoo 16.2.1），
-  binutils 2.47，iverilog v13_0。
-- MSP430 软件乘法需显式链接
+已真实验证（合并后重跑）：
+- 工具链：`riscv32-unknown-linux-musl`、`msp430-elf`、`arm-none-eabi`、
+  `m68k-unknown-elf` 均为 Gentoo 16.2.1，binutils 2.47，iverilog v13_0。
+- `MSP430` 软件乘法需显式链接
   `/usr/lib/gcc/msp430-elf/16/430/libmul_none.a` + `libgcc.a`；
   `__mspabi_mpyi` 不在 libgcc 内。
-- RV32 fibonacci 的 `--no-opt`/`--opt` HDL 与 testbench 逐字节不变。
+- RV32 quicksort：base/opt/opt1 三种模式全部通过，cycles 41317 -> 33189。
+- RV32 layout：base/opt/opt1/axi 全部通过（small=0x1000 large=0x3000）。
+- `mem.ld` 需显式安置 `.note.gnu.build-id`，否则默认 `--build-id` 的
+  binutils 会把孤儿 note 段放进数据窗口并把 `.data` 推出 `__c2hdl_mem_base`。
 - MSP430 fibonacci 的 `--no-opt` 可编译并在 iverilog 下运行。
 
 明确未完成（不得视为已支持）：
-- MSP430 `--opt` 路径对双访存配对步骤仍生成错误 HDL；`--no-opt` 的配对步骤
-  也未跑通到正确结果值。
+- MSP430 双访存配对步骤（`mov 2(r12),0(r12)`、`add #-1,6(r10)`）尚未跑通到
+  正确结果值；`--opt` 路径仍会生成错误 HDL。
 - MSP430 结果值尚未与本机参考比对通过。
 - ARM 后端完全未实现。
+- m68k 后端完全未实现。
 - `test-arch.sh`、`--no-opt`/`--opt` 差分、随机 `ready` 反压、标志定向测试均未做。
 - README 支持矩阵未更新。
 
@@ -46,14 +51,15 @@ C → 对应 GCC/binutils → objdump 汇编行 → 行为级 Verilog Mealy FSM
 | `rv32e`、`rv32em`、`rv32i`、`rv32im`、`rv64i` | 保持现有行为 | 不改变默认目标和已有结果 |
 | `msp430` | 基础 MSP430 CPU，16 位数据/地址，小端，软件乘除 | MSP430X、20 位地址、硬件乘法器外设、低功耗和中断语义 |
 | `arm` | **ARMv4T 的 A32 状态**：固定 32 位指令、小端、AAPCS、软浮点 | Thumb、Thumb-2、IT 块、ARMv5+ 专属指令、VFP/NEON、原子指令和异常模型 |
+| `m68k` | **68020 整数目标**：32 位地址、大端、GCC m68k 调用约定、软浮点 | 68000/CPU32/ColdFire 独立变体、FPU/MMU、68040+ 专属指令、Linux syscall 和异常模型 |
 
-可以额外接受别名 `armv4t-a32`，但 `arm` 必须始终表示上述受限目标，不能随本机 GCC 默认配置漂移。未支持的指令、寻址方式或目标组合必须**报错并指出原 asm 行/PC**；新后端不得沿用“warning 后生成空操作”的静默降级。
+可以额外接受别名 `armv4t-a32` 和 `m68020`，但 `arm`、`m68k` 必须始终表示上述受限目标，不能随本机 GCC 默认配置漂移。未支持的指令、寻址方式或目标组合必须**报错并指出原 asm 行/PC**；新后端不得沿用“warning 后生成空操作”的静默降级。
 
 完成本 TODO 的最低标准：
 
 - [ ] 现有 RV32/RV64 回归不退化。
-- [ ] `msp430` 和 `arm` 都能从本地 C 源码经对应工具链生成 baseline 与 optimized HDL。
-- [ ] 两种架构的 `--no-opt` 与 `--opt` 在相同输入下具有相同最终存储器、标准输出和架构可见结果。
+- [ ] `msp430`、`arm` 和 `m68k` 都能从本地 C 源码经对应工具链生成 baseline 与 optimized HDL。
+- [ ] 三种架构的 `--no-opt` 与 `--opt` 在相同输入下具有相同最终存储器、标准输出和架构可见结果。
 - [ ] 直接分支、间接跳转、函数调用/返回和 PC 稠密化均有定向测试。
 - [ ] 存储器 `ready` 随机反压下结果不变，请求在等待期间保持稳定。
 - [ ] 所有本地实际运行过的命令、工具链版本和回归摘要写入最终提交说明或测试输出；未运行的项目不得标记完成。
@@ -62,19 +68,19 @@ C → 对应 GCC/binutils → objdump 汇编行 → 行为级 Verilog Mealy FSM
 
 - [ ] 开始前读取 `README.md`、`c2hdl.c`、`c2hdl.sh` 和本文件；先确认当前分支与基线提交。
 - [ ] 先用现有工具链跑通 RV32 基线，保存结果，再开始重构。
-- [ ] 每完成一个阶段就做小提交：公共参数化、MSP430、ARM、优化修复、回归分别提交，避免一次性不可审查的大改动。
-- [ ] 新架构只进入 C 路线。若保留 `c2hdl.sh` 的旧 Lisp 兼容路径，必须显式隔离；不得让 `-arch arm` 或 `-arch msp430` 落入 Lisp 后端。
+- [ ] 每完成一个阶段就做小提交：公共参数化、MSP430、ARM、m68k、优化修复、回归分别提交，避免一次性不可审查的大改动。
+- [ ] 新架构只进入 C 路线。若保留 `c2hdl.sh` 的旧 Lisp 兼容路径，必须显式隔离；不得让 `-arch arm`、`-arch msp430` 或 `-arch m68k` 落入 Lisp 后端。
 - [ ] 不为“让回归通过”删除合法指令、绕过测试、放宽结果比较或把未知指令改成 NOP。
 - [ ] 对 GCC 实际产生的指令建立支持清单。每次遇到未映射指令，先确定是后端缺口、编译选项漂移还是未链接的 `libgcc`/newlib 辅助例程，再修复根因。
 - [ ] 每阶段更新本文件的复选框和 README 的支持矩阵，但只记录真实验证结果。
 
-## 2. 先抽离目标描述，不复制两套 RV32 特判
+## 2. 先抽离目标描述，不复制多套 RV32 特判
 
 ### 2.1 目标描述与寄存器规范化
 
 - [ ] 在 `c2hdl.c` 引入内部 `TargetSpec`（名称可调整），至少描述：
   - 目标枚举和显示名称；
-  - 数据宽度、地址宽度和小端规则；
+  - 数据宽度、地址宽度和端序规则；
   - 支持的存储器访问宽度；
   - 寄存器名称、别名和是否属于特殊寄存器；
   - 条件码状态；
@@ -83,20 +89,22 @@ C → 对应 GCC/binutils → objdump 汇编行 → 行为级 Verilog Mealy FSM
 - [ ] 把全局固定的 RV32 `reg_names`、`reg_used`、寄存器数量和特殊寄存器判断改为目标相关状态；默认初始化必须与当前 RV32 完全一致。
 - [ ] ARM 至少规范化 `r0`～`r12`、`sp/r13`、`lr/r14`、`pc/r15` 以及 GCC objdump 可能出现的 `sl/fp/ip` 别名；NZCV/CPSR 不作为普通通用寄存器处理。
 - [ ] MSP430 至少规范化 `pc/r0`、`sp/r1`、`sr/r2`、`cg/r3`、`r4`～`r15`；R2/R3 的常数发生器语义要在操作数解析层明确处理。
+- [ ] m68k 至少规范化 `%d0`～`%d7`、`%a0`～`%a7`、`sp/a7`、`fp/a6`、原架构 PC 和 X/N/Z/V/C；CCR 不作为普通通用寄存器处理。
 - [ ] 只声明实际使用的寄存器这一现有优化应保留，但新增目标的特殊 PC、状态寄存器和返回协议不能被误删。
 
 ### 2.2 分目标 tokenizer/parser
 
-- [ ] 不把当前 `normalize_args()` 原样套到 ARM/MSP430。当前实现把 `#` 后内容当成 objdump 注释，会丢失 ARM `#imm` 和 MSP430 `#imm`。
+- [ ] 不把当前 `normalize_args()` 原样套到 ARM/MSP430/m68k。当前实现把 `#` 后内容当成 objdump 注释，会丢失这些目标的 `#imm`；也不能把 m68k 的 `%`/逗号当成普通注释或 RISC-V 操作数。
 - [ ] ARM parser 必须保留并正确拆分 `#imm`、移位操作数、`[Rn, ...]`、写回 `!`、寄存器列表 `{...}` 和条件/标志后缀。
 - [ ] MSP430 parser 必须保留并区分 `#imm`、`@Rn`、`@Rn+`、`offset(Rn)`、`&absolute`、符号地址、`.w/.b` 后缀和 R2/R3 常数发生器形式。
+- [ ] m68k parser 必须保留并区分 `%An@/@+/@-`、位移和缩放索引、`%pc@(...)`、`#imm`、寄存器列表、绝对/符号地址和分支长度后缀。
 - [ ] 优先让驱动使用本机 objdump 支持的 `--no-show-raw-insn`，减少原始机器码字段干扰；若兼容旧 objdump，则按目标跳过全部 raw encoding 字段，不能假设只有 RISC-V 风格的一个字段。
 - [ ] 标签、命名分支目标、`<symbol>` 注释和 `objdump -S` 混杂的 C 源行必须分别有 fixture 测试。
-- [ ] 保留每条指令的原架构 PC。`AUIPC`、A32 的 PC 读取语义和 MSP430 的 PC 相对寻址不能使用稠密状态编号代替。
+- [ ] 保留每条指令的原架构 PC。`AUIPC`、A32 的 PC 读取语义、MSP430 的 PC 相对寻址和 m68k 的 PC-relative/extension-word 语义不能使用稠密状态编号代替。
 
 ### 2.3 用公共微步骤表示复杂指令
 
-- [ ] 在现有 `Instruction` 与最终 HDL body 之间增加最小微步骤/IR 层，至少能表达：寄存器读、寄存器写、NZCV/SR 读写、ALU、地址计算、单存储器事务、条件谓词、直接/间接控制流。
+- [ ] 在现有 `Instruction` 与最终 HDL body 之间增加最小微步骤/IR 层，至少能表达：寄存器读、寄存器写、NZCV/SR/CCR 读写、ALU、地址计算、单存储器事务、条件谓词、直接/间接控制流。
 - [ ] 普通指令仍应 lowering 为一个微步骤；复杂指令可 lowering 为同一原 asm 行下的多个顺序微步骤。
 - [ ] 多次存储器访问必须展开。不得为了保留“一条 asm 一个状态”而给一次状态塞入多个互相等待的存储器事务。
 - [ ] 展开后，只有首个微步骤作为原架构 PC 的外部入口；内部微步骤使用稠密内部状态，不能重复占用 `mealy_arch_state` 的同一 PC。
@@ -163,7 +171,64 @@ C → 对应 GCC/binutils → objdump 汇编行 → 行为级 Verilog Mealy FSM
 - [ ] 带移位的 `s` 指令若修改 shifter carry，必须按 ARM 规则处理；未实现的变体应拒绝，不得退化为只更新 N/Z。
 - [ ] 为“独立操作并行”和“依赖 ALU 形成组合链”分别保留测试；优化后比较结果，同时报告最大超状态微步骤数，避免只追求周期数而隐藏组合路径增长。
 
-## 5. Mealy/PC 公共正确性任务
+## 5. m68k（首阶段 68020）后端
+
+### 5.1 实测依据、目标边界和工具链
+
+当前 `pqivf_search_one` 与 `pqivf_infer_dma` 的 m68k 静态结果为 **569 + 220 = 789 条指令**，出现 61 种 objdump 助记符/后缀形式。实际输出已经包含存储器到存储器 `move`、带缩放索引的有效地址、`movem`、`bsr/rts`、`bftst`、`mulsw/mulsl`、PC 相对 `lea` 和 `@+ → @+` 双指针更新。这些是指令覆盖清单的依据，不是动态周期或电路性能结论。
+
+- [ ] 以 Motorola M68000 Family Programmer's Reference Manual 和 MC68020 User's Manual 为语义基线；GCC 实际输出只决定覆盖顺序，不能代替架构手册或成为猜测 flags/PC 规则的依据。
+- [ ] 将 `-arch m68k` / `-t m68k` 第一阶段固定为 **68020 整数指令集、32 位地址、大端、GCC m68k 寄存器/栈调用约定、软浮点**；可接受别名 `m68020`。不要把 68000、CPU32、ColdFire、68040/68060 混为同一目标。
+- [ ] 首阶段明确排除 FPU/68881、MMU、异常/中断精确模型、Linux 系统调用和未验证的 68040+ 指令；`m68000` 或 ColdFire 若以后加入，必须建立独立 TargetSpec 和指令覆盖矩阵。
+- [ ] 编译选项显式使用等价于 `-march=68020 -mcpu=68020 -msoft-float` 的受控配置，并禁止 PIC/PIE 和意外 FPU multilib。最终 objdump 若出现目标外指令必须报错。
+- [ ] 默认发现 `m68k-unknown-elf-gcc/objdump/objcopy`，允许 `M68K_PREFIX` 或完整工具路径覆盖。本地已有 `m68k-unknown-linux-gnu` 时可用于 freestanding 编译和 binutils，但不得引入 Linux libc、syscall 或宿主运行环境。
+- [ ] 提供 m68k 大端 linker script 和内存布局；不复用 RISC-V 的小端字打包、固定 PC 步长或 MIF 假设。
+
+### 5.2 GNU m68k parser 与有效地址
+
+- [ ] 规范化 `%d0`～`%d7`、`%a0`～`%a7`、`%sp/%a7`、`%fp/%a6`、`%pc` 和 CCR；按 GNU 的 **source, destination** 顺序解析，不得套用 RISC-V/ARM 的目的操作数位置。
+- [ ] parser 保留 `#immediate`、寄存器 `%` 前缀、`/register-list`、`:w/:l` 索引宽度和 `:1/:2/:4/:8` 缩放，以及 `b...s/b...w/b...l` 分支长度后缀。分支后缀决定位移和下一 PC，不应被当成不同条件语义。
+- [ ] 至少支持实际输出中的有效地址形式：`%An@`、`%An@+`、`%An@-`、`%An@(disp)`、`%An@(disp,%Dn:l)`、`%An@(disp,%Dn:l:scale)`、`%pc@(disp)`、绝对地址和符号地址。
+- [ ] 对索引 `:w` 做符号扩展、`:l` 使用完整 32 位，缩放支持 1/2/4/8；位移按有符号值参与 32 位地址回绕。为 `%a0@(0,%d0:l:4)` 和负位移形式建立原 asm fixture。
+- [ ] `lea` 只计算有效地址，不发起存储器事务且不修改 CCR；`pea` 计算有效地址后执行一次 32 位压栈写，不能把二者当成普通 `move`。
+- [ ] PC 相对有效地址遵守 68020 extension-word 的 PC base 规则，使用原指令地址和扩展字位置计算；不能统一解释为“当前 PC”“下一指令 PC”或 dense state。
+- [ ] 顺序下一 PC 来自 objdump 的下一条原架构地址；变长指令不得沿用固定 `pc+4`。
+
+### 5.3 指令、部分寄存器写与多访存 lowering
+
+- [ ] 先覆盖 PQIVF 实际产生的指令族：`move[b/w/l]`、`movea`、`moveq`、`movem`、`lea/pea`、`clr/tst/cmp/cmpa/cmpi`、`add/sub/adda/suba/addq/addi`、`and/or/eor/not/neg`、`ext`、`lsl/lsr/ror`、`swap`、`mulsw/mulsl`、`bftst`、`bra/bsr/bcc/rts`，以及公共控制流需要的 `jmp/jsr`。
+- [ ] 精确处理目的寄存器部分写：`move.b` 只改 Dn 低 8 位、`move.w` 只改低 16 位，未写位保持；`movea.w` 则按地址寄存器规则符号扩展到 32 位。`moveq` 的 8 位立即数符号扩展到 32 位。
+- [ ] `ext`、`swap`、乘法、立即数/寄存器移位和旋转分别实现，不得用宿主 C 的未定义移位或隐式位宽猜结果。`mulsw` 为 16×16→32 有符号乘法，`mulsl` 按 68020 形式生成 32 位结果。
+- [ ] 单访存融合指令保留为“地址计算 + 一次存储器事务 + 可并行寄存器副作用”；例如存储器源 `add/mul` 不必人为拆成 RV32 风格的独立 load。
+- [ ] 存储器到存储器 `move` 必须展开为读、写微步骤并保存临时值。实测还存在 `%a1@+,%a0@+` 的 byte/long 形式，必须同时保留源读、目的写、源指针和目的指针更新顺序。
+- [ ] `bftst` 不是以 `b` 开头的分支。实现 68020 位域 offset/width 编号、寄存器和存储器位域读取、N/Z 等标志更新；存储器形式产生读事务但不写目的寄存器。为首阶段不接受的其它位域指令提供明确错误。
+- [ ] 每个复杂原 asm 行只暴露一个外部原 PC 入口，内部读/写微步骤使用独立稠密子状态并携带原 asm 行和 substep 调试信息。
+
+### 5.4 `movem`、栈、调用和返回
+
+- [ ] 按寄存器列表和寻址模式实现架构规定的寄存器传输顺序；预递减与普通/后增量模式的顺序不能都假设为 D0→D7→A0→A7。
+- [ ] `movem` 每个寄存器传输占一个存储器微步骤，逐次计算地址并维护 SP/基址写回；基址也出现在寄存器列表中的特殊形式若未实现，必须拒绝。
+- [ ] 覆盖实际序言 `moveml %d2-%d7/%a2-%fp,%sp@-` 和尾声 `moveml %sp@+,%d2-%d7/%a2-%fp`，检查每次反压时地址、写数据、寄存器列表进度和 SP 中间状态一致。
+- [ ] `bsr/jsr` 压入的是变长指令之后的原架构返回 PC，`rts` 从栈弹出 32 位返回地址并进入原 PC→dense state 映射；不能用当前状态编号或直接 `pc+4` 代替。
+- [ ] 保留实测 `bsr` 到下一地址的合法形式，不得把它当成“无用调用”删除；`pea` 参数压栈、嵌套调用、递归和存储器反压都要差分验证。
+
+### 5.5 CCR、分支与 Mealy 优化
+
+- [ ] 将 X/N/Z/V/C 建模为独立架构状态或等效位域，并给每个 accepted 指令建立 flags read/write 表。不能仅实现 Z 后用 RV32 的 `beq/bne` 思路覆盖全部 `bcc`。
+- [ ] 区分常见规则：`move` 到 Dn/存储器更新 N/Z 并清 V/C 而保持 X；`movea/lea` 不改 CCR；`adda/suba` 不改 CCR；`cmp/cmpa/tst` 不写普通目的寄存器；算术指令按各自规则更新 X。完整语义以 68020 手册和定向测试为准。
+- [ ] 至少覆盖分支条件：EQ/NE 看 Z，MI/PL 看 N，CS/CC 看 C，HI=¬C∧¬Z，LS=C∨Z，GE=N==V，LT=N!=V，GT=¬Z∧(N==V)，LE=Z∨(N!=V)。
+- [ ] 对移位/旋转的零计数、X 与 C 更新、`bftst` 的位域结果、乘法和部分宽度写建立边界测试；未实现的特殊形式不得静默退化成只更新 N/Z。
+- [ ] 将 CCR read/write 和 EA 副作用加入调度元数据。无读者的死标志可按公共活性规则消除，仍有读者的标志、源目的同寄存器和 `@+/@-` 更新必须保持原微步骤顺序。
+- [ ] 分别报告“独立操作并行”和“依赖 ALU 组合链”的收益及最大组合链，不能把 m68k 的较少静态指令数直接等同于更少存储器事务或更高 Fmax。
+
+### 5.6 大端存储器与地址副作用
+
+- [ ] 定义 32 位大端数据 RAM 的 byte/word/long 地址和 byte-lane 映射；测试 `move.b/w/l` 的读写位置、符号扩展和跨寄存器部分写，禁止直接复用 RV32 小端打包。
+- [ ] `@+/@-` 按访问宽度更新地址；特别覆盖 A7/SP 的 byte 访问步长规则，以及 long/word 访问的对齐要求。`movem` 按每个 32 位传输更新。
+- [ ] 68020 未对齐 word/long 若纳入支持，必须展开为正确总线事务并验证反压；若首阶段限定对齐数据，则把限制写入目标契约并用测试明确拒绝越界形式，不能混用 68000 与 68020 行为。
+- [ ] AXI 若后续开放给 m68k，需单独验证大端 wdata/rdata、WSTRB byte lane 和非 32 位访问；未完成前 `-arch m68k --axi` 应明确报错。
+
+## 6. Mealy/PC 公共正确性任务
 
 - [ ] 删除新目标路径上的末条指令固定 `pc+4` 假设。顺序下一条地址来自解析到的下一条指令；最后一条正常 fallthrough 应使用明确的长度信息或进入定义好的 sentinel，而不是猜 `+4`。
 - [ ] `next_group()` 仍以 leader、控制流和存储器事务为基本边界，并新增谓词/flags 的正确性约束；不得把含第二个存储器事务的微步骤合并进去。
@@ -172,9 +237,9 @@ C → 对应 GCC/binutils → objdump 汇编行 → 行为级 Verilog Mealy FSM
 - [ ] 默认 optimized 与 `--no-opt` 使用完全相同的指令 lowering，禁止两套语义实现各自漂移。
 - [ ] 新增 `--no-opt`/`--opt` 差分用例必须覆盖每次 bug 修复对应的原始 asm。
 
-## 6. `c2hdl.sh` 和本地 bare-metal/newlib 工具链
+## 7. `c2hdl.sh` 和本地 bare-metal/newlib 工具链
 
-### 6.1 工具链发现
+### 7.1 工具链发现
 
 本地优先使用以下工具链：
 
@@ -188,6 +253,11 @@ arm-none-eabi-objcopy
 msp430-elf-gcc
 msp430-elf-objdump
 msp430-elf-objcopy
+
+# m68k：68020 bare-metal/newlib 工具链
+m68k-unknown-elf-gcc
+m68k-unknown-elf-objdump
+m68k-unknown-elf-objcopy
 ```
 
 若本机安装使用 `arm-unknown-eabi`、`msp430-unknown-elf` 或其他 triplet，通过 prefix/路径覆盖，不修改架构语义：
@@ -195,15 +265,19 @@ msp430-elf-objcopy
 ```bash
 ARM_PREFIX=${ARM_PREFIX:-arm-none-eabi}
 MSP430_PREFIX=${MSP430_PREFIX:-msp430-elf}
+M68K_PREFIX=${M68K_PREFIX:-m68k-unknown-elf}
 
 # 示例：本地实际使用 unknown triplet 时
 ARM_PREFIX=arm-unknown-eabi bash test-arch.sh arm
 MSP430_PREFIX=msp430-unknown-elf bash test-arch.sh msp430
+M68K_PREFIX=m68k-unknown-elf bash test-arch.sh m68k
+# 本地仅有 Linux triplet 时也只使用其 freestanding 编译/binutils：
+M68K_PREFIX=m68k-unknown-linux-gnu bash test-arch.sh m68k
 ```
 
 - [ ] 给 `.sh` 增加明确的 `-objcopy` 覆盖选项，避免回归脚本再建立伪 `riscv32-linux-gnu-objcopy` 符号链接。
 - [ ] 解析完 `-arch` 后再选择目标默认工具链；用户显式给出的 `-cc/-objdump/-objcopy` 优先级最高。
-- [ ] `-mabi` 继续作为 RISC-V 选项；ARM/MSP430 收到不适用选项时给出清楚错误或目标专用处理，不能静默拼接成 RISC-V 命令。
+- [ ] `-mabi` 继续作为 RISC-V 选项；ARM/MSP430/m68k 收到不适用选项时给出清楚错误或目标专用处理，不能静默拼接成 RISC-V 命令。
 - [ ] 记录以下版本和 newlib/libgcc 路径，确认使用的确实是本地交叉工具链：
 
 ```bash
@@ -215,14 +289,14 @@ $OBJDUMP --version
 iverilog -V
 ```
 
-### 6.2 newlib 边界
+### 7.2 newlib 边界
 
 - [ ] 第一阶段使用 newlib 工具链的编译器和 binutils，但不依赖 semihosting、宿主机文件系统或未实现的 `printf/malloc` 系统调用。
 - [ ] 保留 freestanding 输出通道，使用现有内存映射 stdio 或目标专用最小 putchar/final-memory 检查。
 - [ ] 编译器产生 `memcpy/memset`、乘除法或 64 位辅助调用时，要么链接并转换相应例程，要么调整测试源码和编译选项避免该功能；不得留下未解析符号后仍宣称通过。
-- [ ] newlib 的不同 multilib 可能改变 ARM/MSP430 指令集。最终链接和 objdump 必须使用完全一致的 `-march/-mcpu/-marm/-mfloat-abi` 等选项。
+- [ ] newlib 的不同 multilib 可能改变 ARM/MSP430/m68k 指令集。最终链接和 objdump 必须使用完全一致的目标专用 `-march/-mcpu/-marm/-mfloat-abi/-msoft-float` 等选项。
 
-## 7. 回归验证实施
+## 8. 回归验证实施
 
 新增当前 C 路线的 `test-arch.sh`（名称可调整），不要继续扩展已弃用的 Lisp `test-ilp.sh`。脚本至少支持：
 
@@ -230,10 +304,11 @@ iverilog -V
 bash test-arch.sh rv32
 MSP430_PREFIX=msp430-elf bash test-arch.sh msp430
 ARM_PREFIX=arm-none-eabi bash test-arch.sh arm
+M68K_PREFIX=m68k-unknown-elf bash test-arch.sh m68k
 bash test-arch.sh all
 ```
 
-### 7.1 公共测试流程
+### 8.1 公共测试流程
 
 每个目标、每个测试程序都执行：
 
@@ -247,7 +322,7 @@ bash test-arch.sh all
 8. [ ] 打印指令/微步骤数、超状态数、最大超状态长度、baseline/optimized 周期数；这些指标用于发现异常，不设虚假的固定压缩率门槛。
 9. [ ] 任一 warning-as-empty、未知 PC、存储器越界、请求变化、超时或输出差异均使脚本失败。
 
-### 7.2 MSP430 定向测试
+### 8.2 MSP430 定向测试
 
 - [ ] `.b/.w` 读写、16 位回绕、符号扩展和奇/偶地址边界。
 - [ ] 寄存器、立即数、索引、绝对、符号、`@Rn`、`@Rn+` 寻址。
@@ -257,7 +332,7 @@ bash test-arch.sh all
 - [ ] `call/ret`、嵌套调用、递归、栈上的返回地址和间接返回 PC 映射。
 - [ ] 不直接把现有假定 32 位 `int` 的 C 示例输出当作 MSP430 golden；MSP430 的 `int` 通常为 16 位，应使用显式宽度类型和目标自己的期望结果。
 
-### 7.3 ARM 定向测试
+### 8.3 ARM 定向测试
 
 - [ ] 数据处理、立即数、寄存器移位和移位操作数。
 - [ ] 全部已接受谓词及 NZCV 边界，包括有符号溢出、无符号 carry 和条件不成立时不写目的寄存器。
@@ -266,20 +341,32 @@ bash test-arch.sh all
 - [ ] 直接分支、`bx`、间接函数调用、PC 读取和稠密状态映射。
 - [ ] 确认 objdump 中没有 Thumb、VFP/NEON、ARMv5+ 或意外 multilib 指令。
 
-### 7.4 回归控制组
+### 8.4 m68k 定向测试
+
+- [ ] 用原 asm fixture 覆盖 `%An@/@+/@-`、位移、`:w/:l` 索引、`:4/:8` 缩放、负位移、PC-relative `lea`、符号/绝对地址和变长下一 PC。
+- [ ] 覆盖存储器到存储器 `move`、`%a1@+,%a0@+` 双指针更新、`pea` 压栈，以及读/写微步骤在随机 ready 下的请求稳定性。
+- [ ] 覆盖 `movem` 预递减保存、后增量恢复、嵌套调用、递归、`bsr/jsr/rts` 和“跳到下一条”的合法 `bsr`，逐字检查大端栈内容和原 PC 返回映射。
+- [ ] 覆盖 CCR 的 X/N/Z/V/C、全部已接受 `bcc` 条件、零计数移位、部分寄存器写、`movea.w` 符号扩展、`mulsw/mulsl` 和寄存器/存储器 `bftst`。
+- [ ] 覆盖大端 byte/word/long 读写、A7/SP byte 自动增减步长、对齐限制及未对齐访问的明确行为。
+- [ ] 对 `pqivf_search_one + pqivf_infer_dma` 运行同一输入的 C golden、`--no-opt` 和 `--opt` 三方差分，比较 top-k id/dist、错误字段、最终存储器和输出；不把 IO/libc 纳入推理电路边界。
+- [ ] 扫描最终 objdump，确认没有 FPU、68040+、ColdFire 或未支持位域指令；未知指令和未解析辅助符号必须使回归失败。
+
+### 8.5 回归控制组
 
 - [ ] 在相同主机重跑现有 RV32/RV64 C 路线测试，确认公共重构前后语义一致。
 - [ ] 至少保留一个 RV32 `--axi` 回归；若新目标首阶段尚不支持 AXI，应在 CLI 明确拒绝并列入后续 TODO，不能生成未经验证的 AXI HDL。
-- [ ] 若为新目标实现 AXI，则 MSP430 的 16 位数据与 byte lane/wstrb、ARM 的全部访问宽度都要加入反压测试。
+- [ ] 若为新目标实现 AXI，则 MSP430 的 16 位数据与 byte lane/wstrb、ARM 的全部访问宽度、m68k 的大端数据和 byte lane 都要加入反压测试。
 
-## 8. 建议提交顺序与最终交付
+## 9. 建议提交顺序与最终交付
 
 1. [ ] `TargetSpec`、目标 parser、微步骤和内存参数化；RV32 控制组通过。
 2. [ ] MSP430 基础指令、寻址、flags、调用/返回；baseline/optimized 差分通过。
 3. [ ] MSP430 Mealy 并行化、PC 稠密化和反压回归通过。
 4. [ ] ARMv4T/A32 数据处理、load/store、谓词和 flags；定向测试通过。
 5. [ ] ARM 多寄存器访存、调用/返回、间接 PC 和 Mealy 优化通过。
-6. [ ] `.sh` 工具链选择、目标 linker script、`test-arch.sh` 和 README 支持矩阵完成。
-7. [ ] `all` 回归通过，工作区干净，复查 diff 后推送 `main`。
+6. [ ] m68k 有效地址、存储器微步骤、`movem`、CCR 和变长控制流；定向测试通过。
+7. [ ] m68k 大端存储器、调用/返回、Mealy 优化及 PQIVF 双推理函数差分通过。
+8. [ ] `.sh` 工具链选择、目标 linker script、`test-arch.sh` 和 README 支持矩阵完成。
+9. [ ] `all` 回归通过，工作区干净，复查 diff 后推送 `main`。
 
 最终报告必须列出：每个目标实际工具链 triplet/version、运行的测试数、未知指令数（应为零）、baseline/optimized 结果、周期统计和仍存在且会明确报错的限制。任何“本机未安装工具链”“仅编译未仿真”或“只覆盖手工 fixture”的情况都要如实标记，不得视为架构支持完成。

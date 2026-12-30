@@ -19,6 +19,7 @@
 #define BODY_CAP 256
 #define REG_COUNT 31
 #define PROBE_NAME_CAP 256
+#define OPT1_EXPR_CAP 8192
 #define MSP_REG_COUNT 20
 #define MSP_OPERAND_MAX 2
 #define ARM_REG_COUNT 16
@@ -131,8 +132,10 @@ typedef struct {
     const char *setb;
     const char *idle;
     const char *pc;
+    uint32_t mem_base;
     int debug;
     int optimize;
+    int opt1;
     int axi;
     int has_entry_pc;
     uint32_t entry_pc;
@@ -227,6 +230,12 @@ static int reg_used[32];
 static int msb = 31;
 static int unmapped_count;
 static size_t scheduled_groups;
+static uint32_t *opt1_live_out;
+static uint32_t *opt1_exact_masks;
+static uint32_t opt1_probe_mask;
+static unsigned long opt1_forwarded;
+static unsigned long opt1_eliminated;
+static unsigned long opt1_changed_regions;
 static CVariable *c_variables;
 static size_t c_variable_count;
 static size_t c_variable_cap;
@@ -242,6 +251,14 @@ static void die(const char *message)
 static void *xmalloc(size_t size)
 {
     void *p = malloc(size);
+    if (!p)
+        die("out of memory");
+    return p;
+}
+
+static void *xcalloc(size_t count, size_t size)
+{
+    void *p = calloc(count, size);
     if (!p)
         die("out of memory");
     return p;
@@ -2507,6 +2524,370 @@ static void emit_pure_instruction(FILE *out, const Config *cfg, const Instructio
     }
 }
 
+typedef struct {
+    char *rhs;
+    int rd;
+    int simple;
+    int emit;
+} Opt1Atom;
+
+/* Return a simple architectural-register assignment and its RHS source range. */
+static int opt1_simple_assignment(const Instruction *item, int *rd,
+                                  const char **rhs_begin, const char **rhs_end)
+{
+    const char *assignment;
+    const char *begin;
+    const char *end;
+    char lhs[ARG_CAP];
+    size_t length;
+    if (!item->body || !(assignment = strstr(item->body, "<=")) ||
+        strstr(assignment + 2, "<="))
+        return 0;
+    begin = item->body;
+    while (begin < assignment && isspace((unsigned char)*begin))
+        ++begin;
+    end = assignment;
+    while (end > begin && isspace((unsigned char)end[-1]))
+        --end;
+    length = (size_t)(end - begin);
+    if (!length || length >= sizeof(lhs))
+        return 0;
+    memcpy(lhs, begin, length);
+    lhs[length] = '\0';
+    *rd = register_index(lhs);
+    if (*rd < 0)
+        return 0;
+    begin = assignment + 2;
+    while (*begin && isspace((unsigned char)*begin))
+        ++begin;
+    end = item->body + strlen(item->body);
+    while (end > begin && isspace((unsigned char)end[-1]))
+        --end;
+    if (end > begin && end[-1] == ';')
+        --end;
+    while (end > begin && isspace((unsigned char)end[-1]))
+        --end;
+    *rhs_begin = begin;
+    *rhs_end = end;
+    return 1;
+}
+
+static uint32_t opt1_register_reads(const char *begin, const char *end)
+{
+    uint32_t reads = 0;
+    const char *p = begin;
+    while (p < end) {
+        char token[ARG_CAP];
+        size_t length = 0;
+        int reg;
+        if (!(isalpha((unsigned char)*p) || *p == '_')) {
+            ++p;
+            continue;
+        }
+        while (p < end && (isalnum((unsigned char)*p) || *p == '_')) {
+            if (length + 1 < sizeof(token))
+                token[length++] = *p;
+            ++p;
+        }
+        token[length] = '\0';
+        reg = register_index(token);
+        if (reg >= 0)
+            reads |= (uint32_t)1u << reg;
+    }
+    return reads;
+}
+
+static void opt1_instruction_access(const Instruction *item,
+                                    uint32_t *reads, uint32_t *writes)
+{
+    const char *rhs_begin;
+    const char *rhs_end;
+    int rd;
+    *reads = 0;
+    *writes = 0;
+    if (item->flags & INS_MEMORY) {
+        int base = register_index(item->mem_base);
+        int data = register_index(item->mem_rd);
+        if (base >= 0)
+            *reads |= (uint32_t)1u << base;
+        if (item->mem_load) {
+            if (data >= 0)
+                *writes |= (uint32_t)1u << data;
+        } else if (data >= 0) {
+            *reads |= (uint32_t)1u << data;
+        }
+        return;
+    }
+    if (item->flags & INS_CONTROL) {
+        if (streq(item->op, "jal")) {
+            rd = register_index(item->argc >= 2 ? item->arg[0] : "ra");
+            if (rd >= 0)
+                *writes |= (uint32_t)1u << rd;
+        } else if (streq(item->op, "jalr")) {
+            const char *rd_name;
+            const char *base;
+            if (item->argc >= 3)      { rd_name = item->arg[0]; base = item->arg[2]; }
+            else if (item->argc == 2) { rd_name = item->arg[1]; base = item->arg[1]; }
+            else                      { rd_name = item->arg[0]; base = "ra"; }
+            rd = register_index(rd_name);
+            if (rd >= 0)
+                *writes |= (uint32_t)1u << rd;
+            rd = register_index(base);
+            if (rd >= 0)
+                *reads |= (uint32_t)1u << rd;
+        } else if (streq(item->op, "ret")) {
+            *reads |= (uint32_t)1u << 0;
+        } else if (streq(item->op, "jr")) {
+            rd = register_index(item->arg[0]);
+            if (rd >= 0)
+                *reads |= (uint32_t)1u << rd;
+        } else {
+            *reads = opt1_register_reads(item->body, item->body + strlen(item->body));
+        }
+        return;
+    }
+    if (opt1_simple_assignment(item, &rd, &rhs_begin, &rhs_end)) {
+        *writes = (uint32_t)1u << rd;
+        *reads = opt1_register_reads(rhs_begin, rhs_end);
+    } else if (item->body) {
+        /* Unknown side effects are conservatively treated as register readers. */
+        *reads = opt1_register_reads(item->body, item->body + strlen(item->body));
+    }
+}
+
+static uint32_t opt1_external_return_live(void)
+{
+    /* At the external sentinel preserve the C ABI stack/global pointers,
+     * callee-saved registers, and return values.  Caller-saved temporaries such
+     * as t0/t1 remain eligible for dead-write elimination. */
+    uint32_t live = ((uint32_t)1u << 1) | ((uint32_t)1u << 2) |
+                    ((uint32_t)1u << 3) | ((uint32_t)1u << 11) |
+                    ((uint32_t)1u << 12) | ((uint32_t)1u << 23) |
+                    ((uint32_t)1u << 24);
+    int reg;
+    for (reg = 16; reg <= 27; ++reg) /* s2 through s11 */
+        live |= (uint32_t)1u << reg;
+    return live;
+}
+
+/* Global CFG liveness prevents a group-local dead-looking temporary from being
+ * removed when a successor, caller, or C variable probe still observes it. */
+static void opt1_analyze_liveness(void)
+{
+    uint32_t *reads = xmalloc(ins_count * sizeof(*reads));
+    uint32_t *writes = xmalloc(ins_count * sizeof(*writes));
+    uint32_t *live_in = xcalloc(ins_count, sizeof(*live_in));
+    size_t i;
+    size_t j;
+    size_t pass;
+    opt1_live_out = xcalloc(ins_count, sizeof(*opt1_live_out));
+    opt1_probe_mask = 0;
+    for (i = 0; i < c_variable_count; ++i) {
+        const CVariable *variable = &c_variables[i];
+        if (!c_variable_usable(variable))
+            continue;
+        for (j = 0; j < variable->location_count; ++j)
+            if (variable->locations[j].reg >= 0)
+                opt1_probe_mask |= (uint32_t)1u << variable->locations[j].reg;
+    }
+    for (i = 0; i < ins_count; ++i)
+        opt1_instruction_access(&ins[i], &reads[i], &writes[i]);
+    for (pass = 0;; ++pass) {
+        int changed = 0;
+        for (i = ins_count; i-- > 0;) {
+            uint32_t out = 0;
+            uint32_t in;
+            if (streq(ins[i].op, "ret")) {
+                /* A return can reach any converted call fallthrough.  The ABI
+                 * return registers also remain visible at the external sentinel. */
+                out = opt1_external_return_live();
+                for (j = 0; j + 1 < ins_count; ++j)
+                    if (ins[j].flags & INS_LINK)
+                        out |= live_in[j + 1];
+            } else if (streq(ins[i].op, "jr") || streq(ins[i].op, "jalr")) {
+                out = UINT32_MAX;
+            } else {
+                if (i + 1 < ins_count)
+                    out |= live_in[i + 1];
+                else
+                    out |= opt1_external_return_live();
+                if (ins[i].has_target)
+                    for (j = 0; j < ins_count; ++j)
+                        if (ins[j].pc == ins[i].target) {
+                            out |= live_in[j];
+                            break;
+                        }
+            }
+            in = reads[i] | (out & ~writes[i]);
+            if (out != opt1_live_out[i] || in != live_in[i]) {
+                opt1_live_out[i] = out;
+                live_in[i] = in;
+                changed = 1;
+            }
+        }
+        if (!changed)
+            break;
+        if (pass > ins_count)
+            die("opt1 liveness did not converge");
+    }
+    free(reads);
+    free(writes);
+    free(live_in);
+}
+
+static char *opt1_original_rhs(const char *begin, const char *end)
+{
+    StrBuf result;
+    sb_init(&result);
+    sb_printf(&result, "%.*s", (int)(end - begin), begin);
+    return result.s;
+}
+
+static void opt1_escape_definitions(int active[REG_COUNT], Opt1Atom *atoms)
+{
+    int reg;
+    for (reg = 0; reg < REG_COUNT; ++reg) {
+        if (active[reg] >= 0)
+            atoms[active[reg]].emit = 1;
+        active[reg] = -1;
+    }
+}
+
+static char *opt1_substitute(const char *begin, const char *end,
+                             int active[REG_COUNT], Opt1Atom *atoms,
+                             unsigned long *forwarded, int *ok)
+{
+    StrBuf result;
+    const char *p = begin;
+    sb_init(&result);
+    *forwarded = 0;
+    *ok = 1;
+    while (p < end) {
+        const char *start;
+        size_t length;
+        char token[ARG_CAP];
+        int reg;
+        if (!(isalpha((unsigned char)*p) || *p == '_')) {
+            sb_printf(&result, "%c", *p++);
+            continue;
+        }
+        start = p;
+        length = 0;
+        while (p < end && (isalnum((unsigned char)*p) || *p == '_')) {
+            if (length + 1 < sizeof(token))
+                token[length++] = *p;
+            ++p;
+        }
+        token[length] = '\0';
+        reg = register_index(token);
+        if (reg >= 0 && active[reg] >= 0) {
+            /* A sized cast preserves the architectural truncation that used to
+             * happen when the intermediate RHS was assigned to its register. */
+            sb_printf(&result, "(%d'(", msb + 1);
+            sb_printf(&result, "%s", atoms[active[reg]].rhs);
+            sb_printf(&result, "))");
+            ++*forwarded;
+        } else {
+            sb_printf(&result, "%.*s", (int)(p - start), start);
+        }
+    }
+    if (result.len > OPT1_EXPR_CAP) {
+        free(result.s);
+        *ok = 0;
+        return NULL;
+    }
+    return result.s;
+}
+
+/* Greedy pairwise forwarding is a fixed point in one pass: every forwarded RHS
+ * is immediately available to the next instruction, which recursively enables
+ * three-or-more-instruction chains without rescanning the program. */
+static void emit_opt1_pure_group(FILE *out, const Config *cfg,
+                                 size_t first, size_t last, size_t mask_first)
+{
+    size_t count = last - first;
+    Opt1Atom *atoms = xcalloc(count, sizeof(*atoms));
+    int active[REG_COUNT];
+    uint32_t exact = UINT32_MAX;
+    unsigned long forwarded_before = opt1_forwarded;
+    unsigned long eliminated_before = opt1_eliminated;
+    size_t i;
+    int reg;
+    for (reg = 0; reg < REG_COUNT; ++reg)
+        active[reg] = -1;
+    for (i = 0; i < count; ++i) {
+        const Instruction *item = &ins[first + i];
+        const char *rhs_begin;
+        const char *rhs_end;
+        int rd;
+        if (!(item->flags & (INS_CONTROL | INS_MEMORY)) &&
+            !streq(item->op, "auipc") &&
+            opt1_simple_assignment(item, &rd, &rhs_begin, &rhs_end)) {
+            unsigned long forwarded;
+            int ok;
+            char *rhs = opt1_substitute(rhs_begin, rhs_end, active, atoms,
+                                        &forwarded, &ok);
+            if (!ok) {
+                opt1_escape_definitions(active, atoms);
+                rhs = opt1_original_rhs(rhs_begin, rhs_end);
+            } else {
+                opt1_forwarded += forwarded;
+            }
+            atoms[i].rhs = rhs;
+            atoms[i].rd = rd;
+            atoms[i].simple = 1;
+            atoms[i].emit = 0;
+            /* Overwriting a register kills its older definition.  The older
+             * atom remains elided unless it escaped through an unsupported use. */
+            active[rd] = i;
+        } else {
+            uint32_t reads;
+            uint32_t writes;
+            /* Only actual source operands escape through an unsupported body.
+             * A return, for example, reads ra but does not force unrelated dead
+             * temporaries to be written.  Any destination kills its old def. */
+            opt1_instruction_access(item, &reads, &writes);
+            for (reg = 0; reg < REG_COUNT; ++reg) {
+                uint32_t bit = (uint32_t)1u << reg;
+                if ((reads & bit) && active[reg] >= 0)
+                    atoms[active[reg]].emit = 1;
+                if ((reads | writes) & bit)
+                    active[reg] = -1;
+            }
+        }
+    }
+    for (reg = 0; reg < REG_COUNT; ++reg) {
+        if (active[reg] >= 0 &&
+            ((opt1_live_out[last - 1] | opt1_probe_mask) & ((uint32_t)1u << reg)))
+            atoms[active[reg]].emit = 1;
+    }
+    for (i = 0; i < count; ++i) {
+        if (atoms[i].simple && !atoms[i].emit) {
+            exact &= ~((uint32_t)1u << atoms[i].rd);
+            ++opt1_eliminated;
+        }
+    }
+    opt1_exact_masks[mask_first] &= exact;
+    if (forwarded_before != opt1_forwarded || eliminated_before != opt1_eliminated)
+        ++opt1_changed_regions;
+    for (i = 0; i < count; ++i) {
+        const Instruction *item = &ins[first + i];
+        if (!atoms[i].simple) {
+            emit_pure_instruction(out, cfg, item);
+        } else {
+            emit_debug(out, cfg, item);
+            if (atoms[i].emit)
+                fprintf(out, "    %s = %s;\n",
+                        reg_names[atoms[i].rd], atoms[i].rhs);
+            else if (cfg->debug)
+                fprintf(out, "    // opt1: eliminated dead write to %s\n",
+                        reg_names[atoms[i].rd]);
+        }
+        free(atoms[i].rhs);
+    }
+    free(atoms);
+}
+
 static void emit_memory_issue(FILE *out, const Instruction *item, size_t leader_state)
 {
     fprintf(out, "      addr = $signed(%s) + $signed(%s); valid <= 1; write <= %d; size <= %d; ",
@@ -2545,16 +2926,22 @@ static void emit_optimized_group(FILE *out, const Config *cfg, size_t first, siz
         return;
     }
     if (!has_memory) {
-        for (i = first; i < last; ++i)
-            emit_pure_instruction(out, cfg, &ins[i]);
+        if (cfg->opt1)
+            emit_opt1_pure_group(out, cfg, first, last, first);
+        else
+            for (i = first; i < last; ++i)
+                emit_pure_instruction(out, cfg, &ins[i]);
         if (!(ins[last - 1].flags & INS_CONTROL))
             emit_next_state(out, &ins[last - 1], 1, "    ");
         fprintf(out, "end\n");
         return;
     }
     fprintf(out, "    if(!valid) begin\n");
-    for (i = first; i < memory; ++i)
-        emit_pure_instruction(out, cfg, &ins[i]);
+    if (cfg->opt1 && first < memory)
+        emit_opt1_pure_group(out, cfg, first, memory, first);
+    else
+        for (i = first; i < memory; ++i)
+            emit_pure_instruction(out, cfg, &ins[i]);
     emit_memory_issue(out, &ins[memory], group_state);
     fprintf(out, "    end\n");
     fprintf(out, "    else if(valid && !ready) begin mealy_state <= mealy_state; end\n");
@@ -2565,8 +2952,11 @@ static void emit_optimized_group(FILE *out, const Config *cfg, size_t first, siz
         fprintf(out, "      %s = %s;\n", ins[memory].mem_rd, ins[memory].mem_expr);
     if (ins[memory].mem_after[0])
         fprintf(out, "      %s\n", ins[memory].mem_after);
-    for (i = memory + 1; i < last; ++i)
-        emit_pure_instruction(out, cfg, &ins[i]);
+    if (cfg->opt1 && memory + 1 < last)
+        emit_opt1_pure_group(out, cfg, memory + 1, last, first);
+    else
+        for (i = memory + 1; i < last; ++i)
+            emit_pure_instruction(out, cfg, &ins[i]);
     fprintf(out, "    end\nend\n");
 }
 
@@ -2621,6 +3011,9 @@ static void emit_program(FILE *out, const Config *cfg)
                 (unsigned long)max_group, (unsigned long)memory_groups);
     else
         fprintf(stderr, "c2hdl: %lu instructions, unoptimized Mealy FSM\n", (unsigned long)ins_count);
+    if (cfg->opt1)
+        fprintf(stderr, "c2hdl: --opt1 forwarded %lu register reads, eliminated %lu dead writes in %lu code regions\n",
+                opt1_forwarded, opt1_eliminated, opt1_changed_regions);
 }
 
 static void emit_sv_escaped(FILE *out, const char *text)
@@ -3009,6 +3402,20 @@ static void emit_tb_c_model(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "    default: c_model_pc = entry;\n  endcase\nend\nendtask\n\n");
     emit_tb_c_probes(out, pc_bits);
 
+    if (cfg->opt1) {
+        size_t first = 0;
+        fprintf(out, "function automatic [31:0] opt1_exact_mask(input logic [%d:0] value);\n",
+                pc_bits - 1);
+        fprintf(out, "  case(value)\n");
+        while (first < ins_count) {
+            size_t last = next_group(first);
+            fprintf(out, "    'h%X: opt1_exact_mask = 32'h%08X;\n",
+                    ins[first].pc, opt1_exact_masks[first]);
+            first = last;
+        }
+        fprintf(out, "    default: opt1_exact_mask = 32'hFFFFFFFF;\n  endcase\nendfunction\n\n");
+    }
+
     fprintf(out, "always @(posedge clk) begin\n");
     fprintf(out, "  if (!rstb || !setb) begin\n    c_model_initialized = 0;\n  end\n");
     fprintf(out, "  else if (!idle) begin\n");
@@ -3027,10 +3434,21 @@ static void emit_tb_c_model(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "      c_model_initialized = 1;\n    end\n");
     fprintf(out, "    #1;\n    if (c_model_do_step) begin\n      c_model_step(c_model_entry);\n      #1; // settle combinational C probes after the reference update\n");
     fprintf(out, "      assert (pc === c_model_pc) else $fatal(1,\"C behavior PC mismatch at ASM:\\n%%s\", asm_line(c_model_entry));\n");
-    for (reg = 0; reg < reg_count(); ++reg)
-        if (reg_used[reg])
+    for (reg = 0; reg < reg_count(); ++reg) {
+        if (!reg_used[reg])
+            continue;
+        if (cfg->opt1) {
+            fprintf(out, "      if ((opt1_exact_mask(c_model_entry) & 32'h%08X) != 0)\n",
+                    (uint32_t)1u << reg);
+            fprintf(out, "        assert (dut.%s === c_model_%s) else $fatal(1,\"C behavior register %s mismatch at ASM:\\n%%s\", asm_line(c_model_entry));\n",
+                    reg_names[reg], reg_names[reg], reg_names[reg]);
+            fprintf(out, "      else\n        c_model_%s = dut.%s; // dead opt1 state is intentionally don't-care\n",
+                    reg_names[reg], reg_names[reg]);
+        } else {
             fprintf(out, "      assert (dut.%s === c_model_%s) else $fatal(1,\"C behavior register %s mismatch at ASM:\\n%%s\", asm_line(c_model_entry));\n",
                     reg_names[reg], reg_names[reg], reg_names[reg]);
+        }
+    }
     for (i = 0; i < c_variable_count; ++i) {
         const CVariable *variable = &c_variables[i];
         if (!c_variable_usable(variable))
@@ -3060,7 +3478,7 @@ static void emit_testbench(const Config *cfg, int pc_bits)
             cfg->has_entry_pc ? cfg->entry_pc : ins[0].pc);
     fprintf(out, "localparam [PC_BITS-1:0] RA0 = 'h%X;\n",
             max_pc + (uint32_t)sentinel_step());
-    fprintf(out, "localparam [31:0] MEM_BASE = 32'h1000;\n");
+    fprintf(out, "localparam [31:0] MEM_BASE = 32'h%X;\n", cfg->mem_base);
     fprintf(out, "localparam integer MEM_WORDS = 1024;\n");
     fprintf(out, "localparam integer MAX_CYCLES = 100000;\n\n");
     fprintf(out, "reg clk = 0;\nalways #5 clk = ~clk;\n");
@@ -3106,6 +3524,7 @@ static void emit_testbench(const Config *cfg, int pc_bits)
          * misalign odd addresses and widen every byte access. */
         emit_tb_msp_memory(out);
     } else if (cfg->axi) {
+        fprintf(out, "wire mem_in_range = (addr >= MEM_BASE) && (addr < MEM_BASE + MEM_WORDS*4);\n");
         emit_tb_axi_slave(out);
     } else {
         fprintf(out, "wire mem_in_range = (addr >= MEM_BASE) && (addr < MEM_BASE + MEM_WORDS*4);\n");
@@ -3224,7 +3643,9 @@ static void usage(FILE *out)
     fprintf(out, "  -t CPU        rv32e, rv32em, rv32i, rv32im, or rv64i\n");
     fprintf(out, "  --no-opt      one instruction per state for differential tests\n");
     fprintf(out, "  --opt         parallel superstates (default)\n");
+    fprintf(out, "  --opt1        --opt plus greedy forwarding and dead-write elimination\n");
     fprintf(out, "  --axi         use an AXI4-Lite master for external data RAM\n");
+    fprintf(out, "  --mem-base ADDR  data RAM base for -tb, default 0x1000\n");
     fprintf(out, "  -g            retain instruction comments in HDL\n");
     fprintf(out, "  -clk NAME     clock signal, default clk\n");
     fprintf(out, "  -rstb NAME    active-low reset, default rstb\n");
@@ -3261,8 +3682,10 @@ int main(int argc, char **argv)
     cfg.setb = "setb";
     cfg.idle = "idle";
     cfg.pc = "pc";
+    cfg.mem_base = 0x1000;
     cfg.debug = 0;
     cfg.optimize = 1;
+    cfg.opt1 = 0;
     cfg.axi = 0;
     cfg.has_entry_pc = 0;
     cfg.entry_pc = 0;
@@ -3292,11 +3715,16 @@ int main(int argc, char **argv)
             cfg.pc = option_value(argc, argv, &i);
         else if (streq(argv[i], "-g"))
             cfg.debug = 1;
-        else if (streq(argv[i], "--no-opt"))
+        else if (streq(argv[i], "--no-opt")) {
             cfg.optimize = 0;
-        else if (streq(argv[i], "--opt"))
+            cfg.opt1 = 0;
+        } else if (streq(argv[i], "--opt")) {
             cfg.optimize = 1;
-        else if (streq(argv[i], "--axi"))
+            cfg.opt1 = 0;
+        } else if (streq(argv[i], "--opt1")) {
+            cfg.optimize = 1;
+            cfg.opt1 = 1;
+        } else if (streq(argv[i], "--axi"))
             cfg.axi = 1;
         else if (streq(argv[i], "-entry")) {
             /* The testbench starts here rather than at the lowest address in the
@@ -3311,8 +3739,16 @@ int main(int argc, char **argv)
                 fprintf(stderr, "c2hdl: invalid -entry address: %s\n", value);
                 return 2;
             }
-        }
-        else if (streq(argv[i], "-h") || streq(argv[i], "--help")) {
+        } else if (streq(argv[i], "--mem-base")) {
+            const char *text = option_value(argc, argv, &i);
+            long long value;
+            if (!parse_integer(text, &value) || value < 0 ||
+                (unsigned long long)value > UINT32_MAX) {
+                fprintf(stderr, "c2hdl: invalid 32-bit data RAM base: %s\n", text);
+                return 2;
+            }
+            cfg.mem_base = (uint32_t)value;
+        } else if (streq(argv[i], "-h") || streq(argv[i], "--help")) {
             usage(stdout);
             return 0;
         } else {
@@ -3352,6 +3788,13 @@ int main(int argc, char **argv)
             first = next_group(first);
             ++scheduled_groups;
         }
+    }
+    if (cfg.opt1) {
+        size_t index;
+        opt1_analyze_liveness();
+        opt1_exact_masks = xmalloc(ins_count * sizeof(*opt1_exact_masks));
+        for (index = 0; index < ins_count; ++index)
+            opt1_exact_masks[index] = UINT32_MAX;
     }
     out = cfg.output ? fopen(cfg.output, "w") : stdout;
     if (!out) {

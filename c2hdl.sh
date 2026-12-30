@@ -2,9 +2,9 @@
 # DEPRECATED: backup shell/Lisp flow. Use c2hdl.c for the current C route.
 ARCH=rv32e
 MABI=ilp32e
-CC=riscv32-linux-gnu-gcc
-OBJDUMP=riscv32-linux-gnu-objdump
-OBJCOPY=riscv32-linux-gnu-objcopy
+CC=${CC:-riscv32-linux-gnu-gcc}
+OBJDUMP=${OBJDUMP:-riscv32-linux-gnu-objdump}
+OBJCOPY=${OBJCOPY:-riscv32-linux-gnu-objcopy}
 HOSTCC=${HOSTCC:-cc}
 C2HDLC=${C2HDLC:-./.c2hdl-host}
 C_FILES=()
@@ -151,8 +151,16 @@ $OBJDUMP -S "$GCOBJ" \
   | sed -E 's/jal\s+(0x[0-9a-f]+)/jal\tra,\1/g' \
   | tee "$DUMP"
 $OBJCOPY -O binary "$GCOBJ" "${GCOBJ}.bin"
-hexdump -s 4096 -v -e '1/1 "%02x\n"' "${GCOBJ}.bin" > "${GCOBJ}.memh"
-hexdump -s 4096 -v -e '/4 "%08x\n"' "${GCOBJ}.bin" > "${GCOBJ}_32.memh"
+DATA_BASE_HEX=$("$OBJDUMP" -t "$GCOBJ" | awk '$NF == "__c2hdl_mem_base" { print $1; exit }')
+if [[ ! "$DATA_BASE_HEX" =~ ^[0-9a-fA-F]+$ ]]; then
+    echo "c2hdl.sh: __c2hdl_mem_base is missing from $GCOBJ" >&2
+    exit 1
+fi
+DATA_BASE=$((16#$DATA_BASE_HEX))
+DATA_BASE_HEX=$(printf '%x' "$DATA_BASE")
+echo "Data RAM base: 0x${DATA_BASE_HEX}"
+hexdump -s "$DATA_BASE" -v -e '1/1 "%02x\n"' "${GCOBJ}.bin" > "${GCOBJ}.memh"
+hexdump -s "$DATA_BASE" -v -e '/4 "%08x\n"' "${GCOBJ}.bin" > "${GCOBJ}_32.memh"
 awk 'BEGIN { 
     print "WIDTH=32;"; 
     print "DEPTH=1024;"; 
@@ -169,7 +177,7 @@ for name in "${U_NAMES[@]}"; do
       if [[ ! -x "$C2HDLC" ]]; then
         "$HOSTCC" -std=c99 -O2 -Wall -Wextra -Werror -o "$C2HDLC" c2hdl.c || exit 1
       fi
-      "$C2HDLC" --opt -g -s "$DUMP" -t "$ARCH" -o "${GCOBJ}.ilp.v" -top "$BASE" || exit 1
+      "$C2HDLC" --opt --mem-base "0x${DATA_BASE_HEX}" -g -s "$DUMP" -t "$ARCH" -o "${GCOBJ}.ilp.v" -top "$BASE" || exit 1
       mv "${GCOBJ}.ilp.v" "${GCOBJ}.v"
     fi
 done

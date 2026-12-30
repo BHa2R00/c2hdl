@@ -29,7 +29,7 @@ for tool in "$HOSTCC" "$CC" "$OBJDUMP" "$OBJCOPY" "$READELF" "$IVERILOG" "$VVP" 
 done
 
 rm -rf "$WORK"
-mkdir -p "$WORK/base" "$WORK/opt"
+mkdir -p "$WORK/base" "$WORK/opt" "$WORK/opt1"
 C2HDL="$BUILD/c2hdl"
 "$HOSTCC" -std=c99 -O2 -Wall -Wextra -Werror \
   -o "$C2HDL" "$ROOT/c2hdl.c"
@@ -65,18 +65,37 @@ OPT_FLAGS=(
   | sed -E 's/jal\s+(0x[0-9a-f]+)/jal\tra,\1/g' \
   > "$WORK/quicksort.o.s"
 "$OBJCOPY" -O binary "$WORK/quicksort.o" "$WORK/quicksort.o.bin"
-hexdump -s 4096 -v -e '/4 "%08x\n"' "$WORK/quicksort.o.bin" \
+MEM_BASE_HEX=$("$OBJDUMP" -t "$WORK/quicksort.o" \
+  | awk '$NF == "__c2hdl_mem_base" { print $1; exit }')
+if [[ ! "$MEM_BASE_HEX" =~ ^[0-9a-fA-F]+$ ]]; then
+  echo "quicksort link did not export __c2hdl_mem_base" >&2
+  exit 1
+fi
+MEM_BASE=$((16#$MEM_BASE_HEX))
+MEM_BASE_HEX=$(printf '%x' "$MEM_BASE")
+hexdump -s "$MEM_BASE" -v -e '/4 "%08x\n"' "$WORK/quicksort.o.bin" \
   > "$WORK/quicksort.o_32.memh"
 LC_ALL=C "$READELF" --debug-dump=info,loc "$WORK/quicksort.o" > "$WORK/quicksort.debug"
 
-"$C2HDL" --no-opt -g -s "$WORK/quicksort.o.s" -t rv32e \
+"$C2HDL" --no-opt --mem-base "0x$MEM_BASE_HEX" -g -s "$WORK/quicksort.o.s" -t rv32e \
   -o "$WORK/base/quicksort.o.v" -top quicksort \
   -tb "$WORK/base/c_model_tb.sv" --debug-info "$WORK/quicksort.debug"
-"$C2HDL" --opt -g -s "$WORK/quicksort.o.s" -t rv32e \
+"$C2HDL" --opt --mem-base "0x$MEM_BASE_HEX" -g -s "$WORK/quicksort.o.s" -t rv32e \
   -o "$WORK/opt/quicksort.o.v" -top quicksort \
   -tb "$WORK/opt/c_model_tb.sv" --debug-info "$WORK/quicksort.debug"
+"$C2HDL" --opt1 --mem-base "0x$MEM_BASE_HEX" -g -s "$WORK/quicksort.o.s" -t rv32e \
+  -o "$WORK/opt1/quicksort.o.v" -top quicksort \
+  -tb "$WORK/opt1/c_model_tb.sv" --debug-info "$WORK/quicksort.debug" \
+  2> "$WORK/opt1/convert.log"
+cat "$WORK/opt1/convert.log"
+grep -Eq -- '--opt1 forwarded [1-9][0-9]* register reads, eliminated [1-9][0-9]* dead writes' \
+  "$WORK/opt1/convert.log" || {
+  echo "FAIL quicksort C opt1: no forwarding/dead-write optimization occurred" >&2
+  exit 1
+}
 cp "$WORK/quicksort.o_32.memh" "$WORK/base/"
 cp "$WORK/quicksort.o_32.memh" "$WORK/opt/"
+cp "$WORK/quicksort.o_32.memh" "$WORK/opt1/"
 
 symbol_address() {
   local symbol=$1
@@ -149,7 +168,7 @@ text = text.replace("\nendmodule", watchdog + "\nendmodule", 1)
 open(destination, "w").write(text)
 PY
 
-for mode in base opt; do
+for mode in base opt opt1; do
   cp "$WORK/quicksort.o_tb.sv" "$WORK/$mode/"
   echo "=== quicksort: simulate $mode"
   (cd "$WORK/$mode" && "$IVERILOG" -g2012 -s quicksort_tb \
@@ -161,8 +180,12 @@ sed -E 's/\$finish called at [0-9]+ \(1ps\)/$finish called/' \
   "$WORK/base.log" | grep -a -v 'C2HDL_CYCLES=' > "$WORK/base.semantic.log"
 sed -E 's/\$finish called at [0-9]+ \(1ps\)/$finish called/' \
   "$WORK/opt.log" | grep -a -v 'C2HDL_CYCLES=' > "$WORK/opt.semantic.log"
+sed -E 's/\$finish called at [0-9]+ \(1ps\)/$finish called/' \
+  "$WORK/opt1.log" | grep -a -v 'C2HDL_CYCLES=' > "$WORK/opt1.semantic.log"
 diff -u "$WORK/base.semantic.log" "$WORK/opt.semantic.log"
+diff -u "$WORK/base.semantic.log" "$WORK/opt1.semantic.log"
 diff -u "$WORK/base/final.memh" "$WORK/opt/final.memh"
+diff -u "$WORK/base/final.memh" "$WORK/opt1/final.memh"
 
 python3 - "$WORK/base/final.memh" <<'PY'
 import sys
@@ -197,7 +220,7 @@ text = text.replace("(base address)", "(基地址)")
 text = text.replace("<End of list>", "<列表结束>")
 open(sys.argv[2], "w", encoding="utf-8").write(text)
 PY
-"$C2HDL" --opt -g -s "$WORK/quicksort.o.s" -t rv32e \
+"$C2HDL" --opt --mem-base "0x$MEM_BASE_HEX" -g -s "$WORK/quicksort.o.s" -t rv32e \
   -o "$WORK/opt/quicksort.o.v" -top quicksort \
   -tb "$WORK/opt/localized_tb.sv" --debug-info "$WORK/quicksort.localized.debug"
 cmp "$WORK/opt/c_model_tb.sv" "$WORK/opt/localized_tb.sv"
@@ -213,7 +236,7 @@ import sys
 
 work = Path(sys.argv[1])
 sort_pc = sys.argv[2]
-for mode in ("base", "opt"):
+for mode in ("base", "opt", "opt1"):
     path = work / mode / "c_model_tb.sv"
     text = path.read_text()
     if "C behavior memory mismatch" not in text:
@@ -233,7 +256,7 @@ for mode in ("base", "opt"):
     text = text.replace("  pc0 = PC0;", init + "  pc0 = PC0;")
     path.write_text(text)
 PY
-for mode in base opt; do
+for mode in base opt opt1; do
   echo "=== quicksort: C probe/reference assertions $mode"
   (cd "$WORK/$mode" && "$IVERILOG" -g2012 -s quicksort_tb \
     -o c_model_sim.vvp c_model_tb.sv && \
@@ -244,6 +267,9 @@ echo "PASS quicksort C probes: PC, registers, variables, and final RAM match"
 
 base_cycles=$(sed -n 's/.*C2HDL_CYCLES=//p' "$WORK/base.log" | tail -1)
 opt_cycles=$(sed -n 's/.*C2HDL_CYCLES=//p' "$WORK/opt.log" | tail -1)
+opt1_cycles=$(sed -n 's/.*C2HDL_CYCLES=//p' "$WORK/opt1.log" | tail -1)
 printf 'PASS quicksort C ILP: cycles %s -> %s; output and final RAM match\n' \
   "$base_cycles" "$opt_cycles"
+printf 'PASS quicksort C opt1: cycles %s -> %s; output and final RAM match\n' \
+  "$base_cycles" "$opt1_cycles"
 echo "Artifacts: $WORK"
