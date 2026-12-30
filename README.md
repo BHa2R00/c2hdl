@@ -125,6 +125,22 @@ the original one-instruction-per-state FSM for differential regression:
 ./c2hdl --no-opt -s example/fibonacci.o.s -t rv32e -top fibonacci -g -o fibonacci-base.v
 </pre>
 
+`--opt1` implies `--opt` and adds greedy dataflow forwarding plus dead register
+write elimination. In each pure combinational, memory-issue, or memory-complete
+region, a definition such as `r1 = r2 + r3` can be folded into the following
+`r4 = r1 * a1`, producing `r4 = (r2 + r3) * a1`. The substituted expression is
+immediately available to the next instruction, so chains of three or more
+instructions reach the same fixed point without rescanning the program. Sized
+casts preserve the truncation formerly performed by each architectural register
+write, and an expression-size limit falls back to committed writes.
+
+A global control-flow liveness pass keeps definitions needed by successor blocks,
+calls, returns, or valid DWARF C probes. Memory transactions and their ordering
+are unchanged. `--opt1` normally has the same cycle count as `--opt`, because the
+superstate schedule is unchanged; its additional benefit is fewer intermediate
+register writes and redundant dataflow, not a second reduction of the same
+states. Use `--opt1 --axi` to combine it with the AXI4-Lite adapter.
+
 ### C-only quicksort semantic regression
 
 #### Local AI / developer runbook
@@ -160,6 +176,7 @@ used.
    PASS quicksort C probes: localized readelf markers
    PASS quicksort C probes: PC, registers, variables, and final RAM match
    PASS quicksort C ILP: cycles ... -> ...; output and final RAM match
+   PASS quicksort C opt1: cycles ... -> ...; output and final RAM match
    </pre>
 
    Any PC/register/C-variable assertion, final-memory mismatch, timeout, or HDL
@@ -185,7 +202,7 @@ used.
    the simulator provides FSDB PLI support.
 
 The script compiles `example/quicksort.c` once with the ILP-oriented GCC profile,
-then generates both `--no-opt` and `--opt` HDL from that same disassembly. It
+then generates `--no-opt`, `--opt`, and `--opt1` HDL from that same disassembly. It
 extracts `push_a`, `quicksort`, and `pop_a` entry addresses from the new symbol
 table, runs 75 distinct deterministic input values through push/sort/pop, checks
 the signed sorted result, and compares simulator output and final RAM between
@@ -220,8 +237,8 @@ The default external data-memory interface remains the original
 The generated `<module>_axi_lite_master` adapts the FSM's native request to the
 AW, W, B, AR, and R channels, including independent AW/W handshakes and duplicate
 request suppression. The generated testbench includes an AXI slave RAM and the
-same ASM-line assertions. `--axi` works with both the default superstate optimizer
-and `--no-opt`. Instruction decode remains inside the generated FSM, so no unused
+same ASM-line assertions. `--axi` works with `--no-opt`, the default superstate
+optimizer, and `--opt1`. Instruction decode remains inside the generated FSM, so no unused
 external instruction-ROM bus is introduced.
 
 Supported targets are `rv32e`, `rv32em`, `rv32i`, `rv32im`, and `rv64i`. The
@@ -273,8 +290,11 @@ With these probes enabled, the testbench also contains an independent sequential
 architectural reference state. At each non-memory commit it executes the original
 instruction sequence of the DUT superstate; a memory superstate is committed only
 when `ready` completes. Assertions compare the DUT PC, every used architectural
-register, and each valid C-variable probe against this reference. At idle, every
-reference RAM word must also equal the DUT RAM. This checks the compiled C
+register, and each valid C-variable probe against this reference. Under `--opt1`,
+a per-superstate exactness mask excludes only writes proven dead by CFG liveness;
+the reference then resynchronizes those don't-care registers to the DUT before
+the next superstate. Registers used by valid C probes remain live and exact. At
+idle, every reference RAM word must also equal the DUT RAM. This checks the compiled C
 program's architectural behavior without evaluating transient combinational
 values inside a superstate. Variables represented only on the stack, in memory,
 or optimized away have no fabricated register probe; existing memory assertions
