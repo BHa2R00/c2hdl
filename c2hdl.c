@@ -18,13 +18,14 @@
 #define MAX_ARGS 8
 #define BODY_CAP 256
 #define REG_COUNT 31
-#define MSP_REG_COUNT 20
-#define MSP_OPERAND_MAX 2
-#define ARM_REG_COUNT 16
-#define MSP_REG_COUNT 20
-#define MSP_OPERAND_MAX 2
-#define ARM_REG_COUNT 16
 #define PROBE_NAME_CAP 256
+#define MSP_REG_COUNT 20
+#define MSP_OPERAND_MAX 2
+#define ARM_REG_COUNT 16
+/* Reserved range for the internal states that perform the store half of a
+ * memory-to-memory move.  They live above the image so they cannot collide with
+ * a real instruction address. */
+#define MSP_STEP_PC_BIAS 0x80000000u
 
 #define INS_MEMORY 1u
 #define INS_CONTROL 2u
@@ -93,6 +94,9 @@ typedef struct {
      * instructions.  These fields link the pair. */
     int is_second_step;
     uint32_t parent_pc;
+    /* Successor architectural address of a paired step.  Its pc carries the
+     * reserved bias, so the delta cannot be recovered by subtraction. */
+    uint32_t successor_pc;
     /* Byte length of this instruction.  A call must push the architectural
      * fallthrough address, and lowering runs before next_pc is assigned. */
     uint32_t length;
@@ -1224,7 +1228,8 @@ static void translate_msp430(Instruction *item)
             sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
                       item->mem_of, item->mem_base, byte_form ? 1 : 2);
             sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
-            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; end");
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; pc <= 'h%X; end",
+                      item->pc + MSP_STEP_PC_BIAS);
             item->body = b.s;
             return;
         }
@@ -1687,9 +1692,10 @@ static void read_assembly(const Config *cfg)
                 continue;
             translate_instruction(&ins[i]);
             if (ins[i].has_second) {
-                Instruction *step = add_instruction(ins[i].pc);
+                Instruction *step = add_instruction(ins[i].pc + MSP_STEP_PC_BIAS);
                 step->is_second_step = 1;
                 step->parent_pc = ins[i].pc;
+                step->successor_pc = ins[i].next_pc;
                 step->length = ins[i].length;
                 step->next_pc = ins[i].next_pc;
                 copy_string(step->op, OP_CAP, "mov");
@@ -2372,8 +2378,10 @@ static void emit_debug(FILE *out, const Config *cfg, const Instruction *item)
  * appended and the dense state table still maps one PC to one instruction. */
 static void emit_second_step_label(FILE *out, const Instruction *item)
 {
-    fprintf(out, "'h%08X_1 : begin ", item->parent_pc);
-    fprintf(out, "%s <= %s + %u; ", "pc", "pc", item->length ? item->length : 0);
+    fprintf(out, "'h%08X : begin ", item->pc);
+    /* The paired store resumes at its parent's successor, so the fallthrough is
+     * the parent's next_pc rather than the parent's own length. */
+    fprintf(out, "pc <= 'h%X; ", item->successor_pc);
 }
 
 static void emit_baseline_group(FILE *out, const Config *cfg, size_t first, size_t last)
@@ -2545,6 +2553,10 @@ static size_t next_group(size_t first)
 {
     size_t i = first;
     int memory_seen = 0;
+    /* A paired store half forms its own group: it is entered only after the read
+     * half completes, so it cannot share the read half's state. */
+    if (ins[i].is_second_step)
+        return i + 1;
     while (i < ins_count) {
         if (i > first && (ins[i].leader || (ins[i].flags & INS_LINK) ||
                           (memory_seen && (ins[i].flags & INS_MEMORY))))

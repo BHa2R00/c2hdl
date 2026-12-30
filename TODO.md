@@ -2,7 +2,25 @@
 
 本文档是交给本地 AI 的实施与回归验证任务书。目标是扩展**当前 ISO C99 路线** `c2hdl.c` 以及用户使用的 `c2hdl.sh -arch` 接口，而不是给已弃用的 `asm2hdl.lisp` / `ilp.lisp` 增加另一套后端。
 
-当前状态：**仅完成任务规划，尚未实现或验证 MSP430/ARM 支持。**
+当前状态：**部分完成，未达标。** 已完成 TargetSpec 抽象与 MSP430 的 `--no-opt`
+ lowering；ARM 后端、MSP430 `--opt`、`test-arch.sh` 与反压测试均未完成。
+
+已真实验证：
+- 工具链：`arm-unknown-linux-gnueabi-gcc`、`msp430-elf-gcc`（均 Gentoo 16.2.1），
+  binutils 2.47，iverilog v13_0。
+- MSP430 软件乘法需显式链接
+  `/usr/lib/gcc/msp430-elf/16/430/libmul_none.a` + `libgcc.a`；
+  `__mspabi_mpyi` 不在 libgcc 内。
+- RV32 fibonacci 的 `--no-opt`/`--opt` HDL 与 testbench 逐字节不变。
+- MSP430 fibonacci 的 `--no-opt` 可编译并在 iverilog 下运行。
+
+明确未完成（不得视为已支持）：
+- MSP430 `--opt` 路径对双访存配对步骤仍生成错误 HDL；`--no-opt` 的配对步骤
+  也未跑通到正确结果值。
+- MSP430 结果值尚未与本机参考比对通过。
+- ARM 后端完全未实现。
+- `test-arch.sh`、`--no-opt`/`--opt` 差分、随机 `ready` 反压、标志定向测试均未做。
+- README 支持矩阵未更新。
 
 ## 0. 背景、边界与完成标准
 
