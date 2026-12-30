@@ -961,20 +961,41 @@ static void msp_operand_expr(const Instruction *item, const MspOperand *op,
     }
 }
 
-static void msp_flag_body(StrBuf *b, const char *result, const char *left,
-                          const char *right, const char *right_sign,
-                          int subtraction)
+/* MSP430 condition codes.  A byte operation writes only the low byte of the
+ * destination and clears the high byte, and its N/Z describe that byte, so the
+ * width is a parameter here rather than something the caller post-hoc masks.
+ *
+ * The carry sum is widened to 17 bits before comparing: a plain 16-bit add
+ * truncates and would make C permanently zero. */
+static void msp_flag_body_width(StrBuf *b, const char *result, const char *left,
+                                const char *right, const char *right_sign,
+                                int subtraction, int byte_form)
 {
+    int msb = byte_form ? 7 : 15;
+    if (byte_form) {
+        sb_printf(b, "sr_n <= %s[7]; ", result);
+        sb_printf(b, "sr_z <= (%s[7:0] == 8'd0); ", result);
+        if (subtraction)
+            sb_printf(b, "sr_c <= ($unsigned(%s[7:0]) >= $unsigned(%s[7:0])); ",
+                      left, right);
+        else
+            sb_printf(b, "sr_c <= ({1'b0,%s[7:0]} + {1'b0,%s[7:0]}) > 9'h0ff; ",
+                      left, right);
+        sb_printf(b, "sr_v <= (%s[7] != %s) && (%s[7] != %s[7]); ",
+                  left, right_sign, left, result);
+        return;
+    }
     sb_printf(b, "sr_n <= %s[15]; ", result);
     sb_printf(b, "sr_z <= (%s == 16'd0); ", result);
     if (subtraction)
         sb_printf(b, "sr_c <= ($unsigned(%s) >= $unsigned(%s)); ", left, right);
     else
-        sb_printf(b, "sr_c <= ($unsigned(%s) + $unsigned(%s)) > 16'hffff; ",
+        sb_printf(b, "sr_c <= ({1'b0, %s} + {1'b0, %s}) > 17'h0ffff; ",
                   left, right);
-    sb_printf(b, "sr_v <= (%s[15] != %s) && (%s[15] != %s[15]); ",
-              left, right_sign, left, result);
+    sb_printf(b, "sr_v <= (%s[%d] != %s) && (%s[%d] != %s[%d]); ",
+              left, msb, right_sign, left, msb, result, msb);
 }
+
 
 static void msp_load_body(Instruction *item, int byte_form, const char *effect)
 {
@@ -1074,8 +1095,12 @@ static void translate_msp430(Instruction *item)
         item->body = xstrdup("");
         return;
     }
+    /* ret, the branches, and the emulated status-register forms carry no
+     * operand at all. */
     if (item->msp_argc < 1 && !streq(op, "ret") && !streq(op, "jmp") &&
-        !op_in(op, msp430_cc_names))
+        !op_in(op, msp430_cc_names) &&
+        !op_in(op, (const char *const[]){"clrc", "setc", "clrn", "setn",
+                                         "clrz", "setz", NULL}))
         msp_unsupported(item, "missing operands");
     if (item->msp_argc == 1)
         dst = src;
@@ -1138,10 +1163,44 @@ static void translate_msp430(Instruction *item)
         if (!dst || dst->kind != MSP_OPERAND_REGISTER)
             msp_unsupported(item, "clr needs a register destination");
         sb_init(&b);
+        /* Both CLR and CLR.B write the whole register: the byte form clears the
+         * high byte too. */
+        sb_printf(&b, "%s <= 16'd0;", dst->text);
+        item->body = b.s;
+        return;
+    }
+    if (streq(op, "clrc") || streq(op, "clrn") || streq(op, "clrz") ||
+        streq(op, "setc") || streq(op, "setn") || streq(op, "setz")) {
+        /* The emulated status-register forms touch one condition bit and leave
+         * everything else, including the destination register, alone. */
+        sb_init(&b);
+        if (streq(op, "clrc"))       sb_printf(&b, "sr_c <= 1'b0;");
+        else if (streq(op, "setc"))  sb_printf(&b, "sr_c <= 1'b1;");
+        else if (streq(op, "clrn"))  sb_printf(&b, "sr_n <= 1'b0;");
+        else if (streq(op, "setn"))  sb_printf(&b, "sr_n <= 1'b1;");
+        else if (streq(op, "clrz"))  sb_printf(&b, "sr_z <= 1'b0;");
+        else                          sb_printf(&b, "sr_z <= 1'b1;");
+        item->body = b.s;
+        return;
+    }
+    if (streq(op, "inv")) {
+        /* inv dst is "xor #0xffff, dst": it updates N/Z like xor and leaves
+         * the carry and overflow bits untouched. */
+        if (!dst || dst->kind != MSP_OPERAND_REGISTER)
+            msp_unsupported(item, "inv needs a register destination");
+        sb_init(&b);
+        /* Verilog cannot bit-select a parenthesised expression, so the inverted
+         * value goes through the carrier and the flags read that register. */
+        sb_printf(&b, "msp_tmp = ~%s; ", dst->text);
         if (byte_form)
-            sb_printf(&b, "%s[7:0] <= 8'd0;", dst->text);
+            sb_printf(&b, "%s <= {8'd0, msp_tmp[7:0]}; ", dst->text);
         else
-            sb_printf(&b, "%s <= 16'd0;", dst->text);
+            sb_printf(&b, "%s <= msp_tmp; ", dst->text);
+        if (byte_form)
+            sb_printf(&b, "sr_n <= msp_tmp[7]; sr_z <= (msp_tmp[7:0] == 8'd0);");
+        else
+            sb_printf(&b, "sr_n <= msp_tmp[15]; sr_z <= (msp_tmp == 16'd0);");
+        msp_mark_internal("msp_tmp");
         item->body = b.s;
         return;
     }
@@ -1161,19 +1220,28 @@ static void translate_msp430(Instruction *item)
             msp_unsupported(item, "rotate needs a register destination");
         sb_init(&b);
         if (left)
+            /* RLA/RLC shift left: bit 15 rotates out into C, and the incoming
+             * bit is 0 for RLA or the old carry for RLC. */
             sb_printf(&b, "%s <= { %s[14:0], %s };", dst->text, dst->text,
                       through_carry ? "sr_c" : "1'd0");
+        else if (through_carry)
+            /* RRC shifts right through the carry. */
+            sb_printf(&b, "%s <= { sr_c, %s[15:1] };", dst->text, dst->text);
         else
-            sb_printf(&b, "%s <= { %s, %s[15:1] };", dst->text,
-                      through_carry ? "sr_c" : "1'd0", dst->text);
-        sb_printf(&b, "sr_c <= %s; ", dst->text);
+            /* RRA is an *arithmetic* right shift: the sign bit is replicated,
+             * it is not a zero-filled logical shift. */
+            sb_printf(&b, "%s <= { %s[15], %s[15:1] };", dst->text, dst->text,
+                      dst->text);
+        /* C receives the bit that rotated out: bit 15 going left, bit 0 going
+         * right.  The value is the pre-shift one, as these are clocked. */
+        sb_printf(&b, "sr_c <= %s[%d]; ", dst->text, left ? 15 : 0);
         sb_printf(&b, "sr_n <= %s[15]; sr_z <= (%s == 16'd0);", dst->text, dst->text);
         item->body = b.s;
         return;
     }
     if (streq(op, "inc") || streq(op, "dec") ||
         streq(op, "incd") || streq(op, "decd")) {
-        int is_dec = op[1] == 'd';
+        int is_dec = op[0] == 'd'; /* "dec"/"decd", not "inc"/"incd" */
         int word_step = streq(op, "incd") || streq(op, "decd");
         const char *reg;
         if (!dst || dst->kind != MSP_OPERAND_REGISTER)
@@ -1197,9 +1265,11 @@ static void translate_msp430(Instruction *item)
             sb_init(&b);
             if (src->kind == MSP_OPERAND_IMMEDIATE)
                 sb_printf(&b, "%s <= 16'h%04X;", dst->text,
-                          (unsigned)(src->has_value ? src->value : 0) & 0xFFFFu);
+                          (unsigned)(src->has_value ? src->value : 0) &
+                          (byte_form ? 0xFFu : 0xFFFFu));
             else if (byte_form)
-                sb_printf(&b, "%s[7:0] <= %s[7:0];", dst->text, src->text);
+                /* MOV.B clears the destination's high byte. */
+                sb_printf(&b, "%s <= {8'd0, %s[7:0]};", dst->text, src->text);
             else
                 sb_printf(&b, "%s <= %s;", dst->text, src->text);
             item->body = b.s;
@@ -1213,7 +1283,8 @@ static void translate_msp430(Instruction *item)
                                "%s <= %s + %s;", src->reg_name, src->reg_name,
                                msp_auto_step(byte_form));
             if (byte_form)
-                (void)snprintf(effect, sizeof(effect), "%s[7:0] <= rdata_b;", dst->text);
+                (void)snprintf(effect, sizeof(effect), "%s <= {8'd0, rdata_b};",
+                               dst->text);
             else
                 (void)snprintf(effect, sizeof(effect), "%s <= rdata_w;", dst->text);
             msp_load_body(item, byte_form, effect);
@@ -1320,6 +1391,8 @@ static void translate_msp430(Instruction *item)
         item->body = b.s;
         return;
     }
+    /* addc/subc are add/sub with the carry bit folded into the second operand,
+     * so the result expression adds or subtracts sr_c as well. */
     subtraction = streq(op, "sub") || streq(op, "subc");
     logical = op_in(op, (const char *const[]){"and", "bis", "xor", NULL}) != 0;
     if (streq(op, "cmp")) {
@@ -1371,8 +1444,12 @@ static void translate_msp430(Instruction *item)
             sb_init(&result);
             if (streq(op, "add"))
                 sb_printf(&result, "(msp_ld + %s)", srcbuf.s);
+            else if (streq(op, "addc"))
+                sb_printf(&result, "(msp_ld + %s + sr_c)", srcbuf.s);
             else if (streq(op, "sub"))
                 sb_printf(&result, "(msp_ld - %s)", srcbuf.s);
+            else if (streq(op, "subc"))
+                sb_printf(&result, "(msp_ld - %s - sr_c)", srcbuf.s);
             else
                 msp_unsupported(item, "memory-destination form of this operation");
             copy_string(item->second_wdata, ARG_CAP, "msp_tmp");
@@ -1383,11 +1460,13 @@ static void translate_msp430(Instruction *item)
             sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
             sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; msp_tmp = %s; ",
                       result.s);
+            if (byte_form)
+                sb_printf(&b, "msp_tmp = {8'd0, msp_tmp[7:0]}; ");
             /* The operation still updates the condition codes, exactly like its
              * register-destination form. */
             if (!logical)
-                msp_flag_body(&b, "msp_tmp", "msp_ld", srcbuf.s, src_sign.s,
-                              subtraction);
+                msp_flag_body_width(&b, "msp_tmp", "msp_ld", srcbuf.s, src_sign.s,
+                                    subtraction, byte_form);
             sb_printf(&b, "msp_step <= 1; end");
             item->body = b.s;
             free(srcbuf.s);
@@ -1403,8 +1482,12 @@ static void translate_msp430(Instruction *item)
         sb_init(&result);
         if (streq(op, "cmp") || streq(op, "sub"))
             sb_printf(&result, "(%s - %s)", dstbuf.s, srcbuf.s);
+        else if (streq(op, "subc"))
+            sb_printf(&result, "(%s - %s - sr_c)", dstbuf.s, srcbuf.s);
         else if (streq(op, "add"))
             sb_printf(&result, "(%s + %s)", dstbuf.s, srcbuf.s);
+        else if (streq(op, "addc"))
+            sb_printf(&result, "(%s + %s + sr_c)", dstbuf.s, srcbuf.s);
         else if (streq(op, "and"))
             sb_printf(&result, "(%s & %s)", dstbuf.s, srcbuf.s);
         else if (streq(op, "bis"))
@@ -1422,11 +1505,15 @@ static void translate_msp430(Instruction *item)
             sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; ");
         }
         sb_printf(&b, "msp_tmp = %s; ", result.s);
+        if (byte_form)
+            /* The byte form clears the high byte, and a bit-select of the
+             * parenthesised result above would not be legal Verilog. */
+            sb_printf(&b, "msp_tmp = {8'd0, msp_tmp[7:0]}; ");
         if (!streq(op, "cmp"))
-            sb_printf(&b, "%s <= %s; ", dstbuf.s, result.s);
+            sb_printf(&b, "%s <= msp_tmp; ", dstbuf.s);
         if (!logical && (subtraction || streq(op, "add")))
-            msp_flag_body(&b, "msp_tmp", dstbuf.s, srcbuf.s, src_sign.s,
-                          subtraction);
+            msp_flag_body_width(&b, "msp_tmp", dstbuf.s, srcbuf.s, src_sign.s,
+                                subtraction, byte_form);
         if (fused_load) {
             if (has_effect)
                 sb_printf(&b, "%s", effect.s);
@@ -1637,6 +1724,14 @@ static int all_hex_token(const char *s, size_t n)
     return 1;
 }
 
+/* MSP430 emits one raw encoding byte per token, always exactly two hex digits.
+ * Testing against that width keeps a mnemonic that happens to be all-hex
+ * ("addc") from being mistaken for an encoding field. */
+static int msp_encoding_token(const char *s, size_t n)
+{
+    return n == 2 && is_hex(s[0]) && is_hex(s[1]);
+}
+
 
 
 static void read_assembly(const Config *cfg)
@@ -1693,14 +1788,18 @@ static void read_assembly(const Config *cfg)
         /* Skip the encoding field before the mnemonic.  RISC-V and ARM emit it
          * as one long hex token; MSP430 emits one token per byte, so keep
          * consuming while the target is MSP430 and the token is still hex. */
-        if (all_hex_token(token, token_len)) {
+        /* The gate itself must use the per-target test, or a mnemonic that is
+         * all-hex ("addc") enters the loop and the following operand becomes
+         * the opcode. */
+        if (target_is_msp430() ? msp_encoding_token(token, token_len)
+                               : all_hex_token(token, token_len)) {
             for (;;) {
                 p = trim(p);
                 token = p;
                 while (*p && !isspace((unsigned char)*p))
                     ++p;
                 token_len = (size_t)(p - token);
-                if (!target_is_msp430() || !all_hex_token(token, token_len))
+                if (!target_is_msp430() || !msp_encoding_token(token, token_len))
                     break;
             }
         }
