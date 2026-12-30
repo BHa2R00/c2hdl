@@ -412,11 +412,6 @@ static int target_is_msp430(void)
     return tgt && tgt->id == TARGET_MSP430;
 }
 
-static int target_is_arm(void)
-{
-    return tgt && tgt->id == TARGET_ARM;
-}
-
 /* "_init" only for MSP430: its r1/r10 pair makes the bare "<reg>0" form
  * ambiguous, while RISC-V keeps its historical names because the checked-in
  * example testbenches bind them. */
