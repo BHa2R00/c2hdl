@@ -20,8 +20,10 @@
 #define REG_COUNT 31
 #define PROBE_NAME_CAP 256
 #define OPT1_EXPR_CAP 8192
-#define MSP_REG_COUNT 20
+#define MSP_REG_COUNT 21
 #define MSP_OPERAND_MAX 2
+/* Extra microsteps beyond the head: read source + read destination + store. */
+#define MSP_MAX_SUBSTEPS 2
 #define ARM_REG_COUNT 16
 /* Reserved range for the internal states that perform the store half of a
  * memory-to-memory move.  They live above the image so they cannot collide with
@@ -55,6 +57,20 @@ typedef struct {
     char text[ARG_CAP];
 } MspOperand;
 
+/* One extra microstep of an architectural PC: a single memory transaction plus
+ * the register/flag effect that runs when it completes.  A memory-to-memory
+ * move, a memory-destination ALU form and a two-memory add all expand into a
+ * head state plus these, so no FSM state ever owns two transactions. */
+typedef struct {
+    int write;                  /* 1 = store, 0 = load */
+    int size;                   /* memory 'size' code */
+    char of[ARG_CAP];
+    char base[ARG_CAP];
+    char rd[ARG_CAP];           /* load destination, empty -> msp_ld */
+    char wdata[ARG_CAP];        /* store data, empty -> msp_tmp */
+    char effect[BODY_CAP];      /* statements run when the transfer completes */
+} MspSubstep;
+
 typedef struct {
     uint32_t pc;
     uint32_t next_pc;
@@ -83,17 +99,16 @@ typedef struct {
     char mem_after[BODY_CAP];
     MspOperand msp_ops[MSP_OPERAND_MAX];
     int msp_argc;
-    /* A memory-to-memory move needs two transactions.  The second one is held
-     * here and emitted after the first completes, so a single state never owns
-     * two memory transactions.  Both steps keep this instruction's PC. */
-    char second_of[ARG_CAP];
-    char second_base[ARG_CAP];
-    char second_wdata[ARG_CAP];
-    int has_second;
+    /* Extra microsteps of this architectural PC; the head's own transfer is
+     * item->body.  They become further arms selected by msp_step, so the dense
+     * state table still maps one PC to one instruction. */
+    MspSubstep substep[MSP_MAX_SUBSTEPS];
+    int substep_count;
     /* The store half is emitted as its own FSM state but keeps the parent's
      * architectural PC, so the dense state table never maps one PC to two
      * instructions.  These fields link the pair. */
     int is_second_step;
+    int substep_index;      /* 1-based index of this extra substep */
     uint32_t parent_pc;
     /* Successor architectural address of a paired step.  Its pc carries the
      * reserved bias, so the delta cannot be recovered by subtraction. */
@@ -198,12 +213,12 @@ static const char *const msp430_reg_names[MSP_REG_COUNT] = {
     "r0", "r1", "r2", "r3",
     "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11",
     "r12", "r13", "r14", "r15",
-    "msp_ret", "msp_tmp", "msp_ld", "msp_entry"
+    "msp_ret", "msp_tmp", "msp_ld", "msp_entry", "msp_sum"
 };
 
 static const char *const msp430_no_alias[MSP_REG_COUNT] = {
     "", "", "", "", "", "", "", "", "", "", "", "",
-    "", "", "", "", "", "", "", ""
+    "", "", "", "", "", "", "", "", ""
 };
 
 /* ARMv4T A32: r0..r12 are general, r13 the stack pointer, r14 the link
@@ -1083,6 +1098,36 @@ static const char *const msp430_cc_names[] = {
     "jz", "jnz", "jn", "jge", "jl", "jc", "jnc", NULL
 };
 
+/* Append one extra microstep of this architectural PC. */
+static void msp_add_substep(Instruction *item, int write, int size,
+                            const char *of, const char *base,
+                            const char *rd, const char *wdata,
+                            const char *effect)
+{
+    MspSubstep *sub;
+    if (item->substep_count >= MSP_MAX_SUBSTEPS)
+        msp_unsupported(item, "more than two extra memory microsteps");
+    sub = &item->substep[item->substep_count++];
+    memset(sub, 0, sizeof(*sub));
+    sub->write = write;
+    sub->size = size;
+    copy_string(sub->of, ARG_CAP, of);
+    copy_string(sub->base, ARG_CAP, base);
+    if (rd)
+        copy_string(sub->rd, ARG_CAP, rd);
+    if (wdata)
+        copy_string(sub->wdata, ARG_CAP, wdata);
+    copy_string(sub->effect, BODY_CAP, effect ? effect : "");
+}
+
+/* The store half of a read/modify/write pair: the same addressing mode as the
+ * head, with the computed value in msp_tmp. */
+static void msp_add_writeback(Instruction *item, const char *of, const char *base,
+                              int byte_form)
+{
+    msp_add_substep(item, 1, byte_form ? 1 : 2, of, base, "", "msp_tmp", "");
+}
+
 static void translate_msp430(Instruction *item)
 {
     const char *op = item->op;
@@ -1234,34 +1279,64 @@ static void translate_msp430(Instruction *item)
         streq(op, "rlc") || streq(op, "rrc")) {
         int left = op[1] == 'l';
         int through_carry = op[2] == 'c';
-        if (!dst || dst->kind != MSP_OPERAND_REGISTER)
-            msp_unsupported(item, "rotate needs a register destination");
-        sb_init(&b);
-        /* The rotated-out bit is read before the destination is written, and the
-         * new value is computed in the carrier, so the arm is correct whether the
-         * writes are blocking (optimized chain) or not (baseline). */
-        /* Order matters for a blocking chain: the new value consumes the *old*
-         * carry, so the carrier is computed before C is overwritten, and C is
-         * taken from the destination before the destination is written. */
+        const char *value;
+        StrBuf eff;
+        if (!dst || (! (dst->kind == MSP_OPERAND_REGISTER) &&
+                     !msp_operand_is_memory(dst)))
+            msp_unsupported(item, "rotate needs a register or memory operand");
+
+        /* The rotated-out bit is read before the value is overwritten, and the
+         * new value is computed in the carrier, so the arm is correct whether
+         * the writes are blocking (optimized chain) or not (baseline).  The new
+         * value consumes the *old* carry, so the carrier is computed before C
+         * is overwritten. */
+        sb_init(&eff);
+        value = dst->kind == MSP_OPERAND_REGISTER ? dst->text : "msp_ld";
         if (left)
             /* RLA/RLC shift left: bit 15 rotates out into C, and the incoming
              * bit is 0 for RLA or the old carry for RLC. */
-            sb_printf(&b, "msp_tmp = { %s[14:0], %s }; ", dst->text,
+            sb_printf(&eff, "msp_tmp = { %s[14:0], %s }; ", value,
                       through_carry ? "sr_c" : "1'd0");
         else if (through_carry)
             /* RRC shifts right through the carry. */
-            sb_printf(&b, "msp_tmp = { sr_c, %s[15:1] }; ", dst->text);
+            sb_printf(&eff, "msp_tmp = { sr_c, %s[15:1] }; ", value);
         else
             /* RRA is an *arithmetic* right shift: the sign bit is replicated,
              * it is not a zero-filled logical shift. */
-            sb_printf(&b, "msp_tmp = { %s[15], %s[15:1] }; ", dst->text,
-                      dst->text);
-        sb_printf(&b, "sr_c <= %s[%d]; ", dst->text, left ? 15 : 0);
-        sb_printf(&b, "%s <= msp_tmp; ", dst->text);
-        sb_printf(&b, "sr_n <= msp_tmp[15]; sr_z <= (msp_tmp == 16'd0);");
+            sb_printf(&eff, "msp_tmp = { %s[15], %s[15:1] }; ", value, value);
+        sb_printf(&eff, "sr_c <= %s[%d]; ", value, left ? 15 : 0);
+        sb_printf(&eff, "sr_n <= msp_tmp[15]; sr_z <= (msp_tmp == 16'd0);");
         msp_mark_internal("msp_tmp");
-        item->body = b.s;
-        return;
+
+        if (dst->kind == MSP_OPERAND_REGISTER) {
+            sb_init(&b);
+            sb_printf(&b, "%s %s <= msp_tmp;", eff.s, dst->text);
+            item->body = b.s;
+            free(eff.s);
+            return;
+        }
+        /* Memory operand: read it, rotate, write it back.  The compute runs in
+         * the read's completion branch, so msp_tmp is already valid when the
+         * writeback substep issues. */
+        {
+            char of[ARG_CAP];
+            char base[ARG_CAP];
+            msp_effective_address(dst, of, base);
+            msp_memory_transfer(item, dst, byte_form, 1, "msp_ld");
+            sb_init(&b);
+            sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
+                      item->mem_of, item->mem_base, byte_form ? 1 : 2);
+            sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; %s ",
+                      eff.s);
+            sb_printf(&b, "msp_step <= 2'd1; end");
+            item->body = b.s;
+            msp_add_writeback(item, of, base, byte_form);
+            msp_mark_internal("msp_ld");
+            msp_mark_internal("msp_tmp");
+            free(eff.s);
+            return;
+        }
     }
     if (streq(op, "inc") || streq(op, "dec") ||
         streq(op, "incd") || streq(op, "decd")) {
@@ -1276,10 +1351,6 @@ static void translate_msp430(Instruction *item)
             char base[ARG_CAP];
             msp_effective_address(dst, of, base);
             msp_memory_transfer(item, dst, byte_form, 1, "msp_ld");
-            copy_string(item->second_of, ARG_CAP, of);
-            copy_string(item->second_base, ARG_CAP, base);
-            copy_string(item->second_wdata, ARG_CAP, "msp_tmp");
-            item->has_second = 1;
             sb_init(&b);
             sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
                       item->mem_of, item->mem_base, byte_form ? 1 : 2);
@@ -1296,6 +1367,9 @@ static void translate_msp430(Instruction *item)
             else
                 sb_printf(&b, "sr_c <= 1'b1; ");
             sb_printf(&b, "msp_step <= 1; end");
+            /* The store half is a separate microstep, so this state still owns
+             * only the read transaction. */
+            msp_add_writeback(item, of, base, byte_form);
             msp_mark_internal("msp_tmp");
             msp_mark_internal("msp_ld");
             item->body = b.s;
@@ -1374,16 +1448,16 @@ static void translate_msp430(Instruction *item)
                                "%s <= %s + %s;", src->reg_name, src->reg_name,
                                msp_auto_step(byte_form));
             msp_effective_address(dst, of, base);
-            copy_string(item->second_of, ARG_CAP, of);
-            copy_string(item->second_base, ARG_CAP, base);
-            copy_string(item->second_wdata, ARG_CAP, "msp_ld");
-            item->has_second = 1;
+            /* The store half is its own microstep; the head only reads. */
+            msp_add_writeback(item, of, base, byte_form);
+            copy_string(item->substep[0].wdata, ARG_CAP, "msp_ld");
             sb_init(&b);
             sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
                       item->mem_of, item->mem_base, byte_form ? 1 : 2);
             sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
-            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; msp_step <= 1; end");
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; msp_step <= 2'd1; end");
             item->body = b.s;
+            mark_register("msp_ld");
             return;
         }
         msp_unsupported(item, "mov with this operand combination");
@@ -1499,6 +1573,76 @@ static void translate_msp430(Instruction *item)
                 sb_printf(&srcbyte, "8'h%02X", (unsigned)(value & 0xFF));
             }
         }
+        if (fused_load && dst && msp_operand_is_memory(dst) &&
+            !streq(op, "cmp")) {
+            /* Both the source and the destination are in memory.  That needs
+             * two reads and a write: the head reads the source, substep 1 reads
+             * the destination and computes, substep 2 writes the result back.
+             * Three transactions, never more than one per state. */
+            char dof[ARG_CAP];
+            char dbase[ARG_CAP];
+            msp_effective_address(dst, dof, dbase);
+            sb_init(&result);
+            if (streq(op, "add"))
+                sb_printf(&result, "(msp_sum + %s)", srcbuf.s);
+            else if (streq(op, "addc"))
+                sb_printf(&result, "(msp_sum + %s + sr_c)", srcbuf.s);
+            else if (streq(op, "sub"))
+                sb_printf(&result, "(msp_sum - %s)", srcbuf.s);
+            else if (streq(op, "subc"))
+                sb_printf(&result, "(msp_sum - %s - sr_c)", srcbuf.s);
+            else
+                msp_unsupported(item, "two-memory form of this operation");
+            /* Head: read the source.  The @Rn+ increment of the source is the
+             * side effect that completes with this transfer. */
+            sb_init(&b);
+            sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
+                      item->mem_of, item->mem_base, byte_form ? 1 : 2);
+            sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w;%s msp_step <= 2'd1; end",
+                      has_effect ? effect.s : "");
+            item->body = b.s;
+            /* Substep 1: read the destination into the second carrier, then
+             * compute the result and the condition codes. */
+            {
+                StrBuf eff;
+                sb_init(&eff);
+                sb_printf(&eff, "msp_tmp = %s; ", result.s);
+                if (byte_form)
+                    sb_printf(&eff, "msp_tmp = {8'd0, msp_tmp[7:0]}; ");
+                if (logical)
+                    msp_flag_logical(&eff, "msp_tmp", byte_form);
+                else
+                    msp_flag_body_width(&eff, "msp_tmp", "msp_sum", srcbuf.s,
+                                        srcbyte.s, src_sign.s, subtraction,
+                                        byte_form);
+                msp_add_substep(item, 0, byte_form ? 1 : 2, dof, dbase, "msp_sum",
+                                "", eff.s);
+                free(eff.s);
+            }
+            /* Substep 2: write the result back, with the destination's @Rn+
+             * increment as its side effect. */
+            {
+                StrBuf eff;
+                sb_init(&eff);
+                if (dst->kind == MSP_OPERAND_INDIRECT_AUTO)
+                    sb_printf(&eff, "%s <= %s + %s; ", dst->reg_name,
+                              dst->reg_name, msp_auto_step(byte_form));
+                msp_add_substep(item, 1, byte_form ? 1 : 2, dof, dbase, "",
+                                "msp_tmp", eff.s);
+                free(eff.s);
+            }
+            msp_mark_internal("msp_ld");
+            msp_mark_internal("msp_sum");
+            msp_mark_internal("msp_tmp");
+            free(srcbuf.s);
+            free(src_sign.s);
+            free(srcbyte.s);
+            free(dstbuf.s);
+            free(effect.s);
+            free(result.s);
+            return;
+        }
         if (dst && msp_operand_is_memory(dst) && streq(op, "cmp") &&
             (src->kind == MSP_OPERAND_REGISTER || src->kind == MSP_OPERAND_IMMEDIATE)) {
             /* cmp only reads the memory destination: the difference is
@@ -1537,8 +1681,6 @@ static void translate_msp430(Instruction *item)
             char base[ARG_CAP];
             msp_effective_address(dst, of, base);
             msp_memory_transfer(item, dst, byte_form, 1, "msp_ld");
-            copy_string(item->second_of, ARG_CAP, of);
-            copy_string(item->second_base, ARG_CAP, base);
             sb_init(&result);
             if (streq(op, "add"))
                 sb_printf(&result, "(msp_ld + %s)", srcbuf.s);
@@ -1550,8 +1692,7 @@ static void translate_msp430(Instruction *item)
                 sb_printf(&result, "(msp_ld - %s - sr_c)", srcbuf.s);
             else
                 msp_unsupported(item, "memory-destination form of this operation");
-            copy_string(item->second_wdata, ARG_CAP, "msp_tmp");
-            item->has_second = 1;
+            msp_add_writeback(item, of, base, byte_form);
             sb_init(&b);
             sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
                       item->mem_of, item->mem_base, byte_form ? 1 : 2);
@@ -1567,10 +1708,11 @@ static void translate_msp430(Instruction *item)
             else
                 msp_flag_body_width(&b, "msp_tmp", "msp_ld", srcbuf.s, srcbyte.s,
                                     src_sign.s, subtraction, byte_form);
-            sb_printf(&b, "msp_step <= 1; end");
+            sb_printf(&b, "msp_step <= 2'd1; end");
             item->body = b.s;
             free(srcbuf.s);
             free(src_sign.s);
+            free(srcbyte.s);
             free(dstbuf.s);
             free(effect.s);
             free(result.s);
@@ -1949,63 +2091,71 @@ static void read_assembly(const Config *cfg)
             if (ins[i].is_second_step)
                 continue;
             translate_instruction(&ins[i]);
-            if (ins[i].has_second) {
-                /* add_instruction() can realloc the array, so every value the
-                 * paired step needs is copied out of the parent first. */
+            if (ins[i].substep_count) {
+                /* Each extra microstep becomes its own instruction entry right
+                 * after the head, so the emitter folds them into one arm
+                 * selected by msp_step.  A state therefore still owns at most
+                 * one memory transaction, and the dense state table maps this
+                 * PC to one instruction. */
                 Instruction parent = ins[i];
-                Instruction pair;
-                Instruction *step = &pair;
-                memset(step, 0, sizeof(*step));
-                step->pc = parent.pc;
-                step->is_second_step = 1;
-                step->parent_pc = parent.pc;
-                step->successor_pc = parent.next_pc;
-                step->length = parent.length;
-                step->next_pc = parent.next_pc;
-                copy_string(step->op, OP_CAP, "mov");
-                copy_string(step->comment, ARG_CAP, parent.comment);
-                copy_string(step->second_of, ARG_CAP, parent.second_of);
-                copy_string(step->second_base, ARG_CAP, parent.second_base);
-                copy_string(step->second_wdata, ARG_CAP, parent.second_wdata);
-                /* The paired store is a memory instruction in its own right, so
-                 * the memory-issue helper must see its own fields. */
-                step->flags |= INS_MEMORY;
-                step->mem_load = 0;
-                step->mem_write = 1;
-                step->mem_size = parent.mem_size;
-                copy_string(step->mem_of, ARG_CAP, parent.second_of);
-                copy_string(step->mem_base, ARG_CAP, parent.second_base);
-                copy_string(step->mem_rd, ARG_CAP, "msp_tmp");
-                {
+                int k;
+                for (k = 0; k < parent.substep_count; ++k) {
+                    Instruction substep;
+                    Instruction *step = &substep;
+                    const MspSubstep *sub = &parent.substep[k];
                     StrBuf sb2;
+                    memset(step, 0, sizeof(*step));
+                    step->pc = parent.pc;
+                    step->is_second_step = 1;
+                    step->substep_index = k + 1;
+                    step->parent_pc = parent.pc;
+                    step->successor_pc = parent.next_pc;
+                    step->length = parent.length;
+                    step->next_pc = parent.next_pc;
+                    step->flags |= INS_MEMORY;
+                    step->mem_load = !sub->write;
+                    step->mem_write = sub->write;
+                    step->mem_size = sub->size;
+                    copy_string(step->mem_of, ARG_CAP, sub->of);
+                    copy_string(step->mem_base, ARG_CAP, sub->base);
+                    copy_string(step->mem_rd, ARG_CAP, "msp_tmp");
                     sb_init(&sb2);
-                    /* No pc assignment in the !valid/!ready branches: leaving pc
-                     * unassigned holds it, whereas 'pc <= pc' here would override
-                     * the successor a later branch assigns. */
-                    sb_printf(&sb2, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 1; size <= 2; wdata <= %s; pc <= pc; end ",
-                              step->second_of, step->second_base,
-                              step->second_wdata[0] ? step->second_wdata : "msp_ld");
+                    /* Hold pc in the waiting branches; only the last microstep
+                     * advances the architectural PC, and it clears the step
+                     * selector so the next instruction starts at step 0. */
+                    sb_printf(&sb2, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= %d; size <= %d; ",
+                              sub->of, sub->base, sub->write, sub->size);
+                    if (sub->write)
+                        sb_printf(&sb2, "wdata <= %s; ",
+                                  sub->wdata[0] ? sub->wdata : "msp_tmp");
+                    sb_printf(&sb2, "pc <= pc; end ");
                     sb_printf(&sb2, "else if(valid && !ready) begin pc <= pc; end ");
-                    sb_printf(&sb2, "else if(valid && ready) begin valid <= 0; msp_step <= 0; pc <= 'h%X; end",
-                              step->successor_pc);
+                    sb_printf(&sb2, "else if(valid && ready) begin valid <= 0; ");
+                    if (!sub->write)
+                        sb_printf(&sb2, "%s = rdata_w; ",
+                                  sub->rd[0] ? sub->rd : "msp_ld");
+                    sb_printf(&sb2, "%s ", sub->effect);
+                    if (k + 1 == parent.substep_count)
+                        sb_printf(&sb2, "msp_step <= 2'd0; pc <= 'h%X;",
+                                  parent.next_pc);
+                    else
+                        sb_printf(&sb2, "msp_step <= 2'd%d;", k + 2);
+                    sb_printf(&sb2, " end");
                     step->body = sb2.s;
+                    /* Insert each substep directly after the head and any
+                     * previous substep, so the emitter sees them in order. */
+                    if (ins_count == ins_cap) {
+                        ins_cap = ins_cap ? ins_cap * 2 : 128;
+                        ins = xrealloc(ins, ins_cap * sizeof(*ins));
+                    }
+                    memmove(&ins[i + 2 + k], &ins[i + 1 + k],
+                            (ins_count - (i + 1 + k)) * sizeof(*ins));
+                    ins[i + 1 + k] = substep;
+                    ++ins_count;
+                    mark_register("msp_ld");
+                    mark_register("msp_tmp");
                 }
-                mark_register("msp_ld");
-                /* The second half needs the carrier too, or the register file
-                 * would not declare it. */
-                mark_register("msp_tmp");
-                /* Insert the pair directly after its parent so the baseline
-                 * emitter's "parent + following instruction" fold picks the
-                 * right one; appending would pair it with a later parent. */
-                if (ins_count == ins_cap) {
-                    ins_cap = ins_cap ? ins_cap * 2 : 128;
-                    ins = xrealloc(ins, ins_cap * sizeof(*ins));
-                }
-                memmove(&ins[i + 2], &ins[i + 1],
-                        (ins_count - (i + 1)) * sizeof(*ins));
-                ins[i + 1] = pair;
-                ++ins_count;
-                ++i;
+                i += parent.substep_count;
             }
         }
         /* Re-derive the sequential addresses now that the paired steps exist. */
@@ -2460,7 +2610,7 @@ static void emit_declared_registers(FILE *out)
         fprintf(out, "reg sr_n, sr_z, sr_c, sr_v;\n");
     /* Selects which microstep of a paired architectural PC is active. */
     if (target_is_msp430())
-        fprintf(out, "reg msp_step;\n");
+        fprintf(out, "reg [1:0] msp_step;\n");
 }
 
 static void emit_axi_port_list(FILE *out)
@@ -2590,7 +2740,7 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
     if (target_has_flags())
         fprintf(out, "    sr_n <= 1'b0; sr_z <= 1'b0; sr_c <= 1'b0; sr_v <= 1'b0;\n");
     if (target_is_msp430())
-        fprintf(out, "    msp_step <= 1'b0;\n");
+        fprintf(out, "    msp_step <= 2'd0;\n");
     fprintf(out, "    %s <= 1;\n", cfg->idle);
     fprintf(out, "    valid <= 0;\n    write <= 0;\n    size <= 0;\n    addr = 0;\n");
     if (use_optimized(cfg))
@@ -2607,7 +2757,7 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
                 cfg->pc, cfg->pc, max_pc, max_pc, sentinel_step(), cfg->pc);
     emit_initial_registers(out);
     if (target_is_msp430())
-        fprintf(out, "      msp_step <= 1'b0;\n");
+        fprintf(out, "      msp_step <= 2'd0;\n");
     fprintf(out, "      %s <= 0;\n    end\n", cfg->idle);
     fprintf(out, "    else if(!%s) begin\n", cfg->idle);
     if (use_optimized(cfg))
@@ -2687,18 +2837,25 @@ static void emit_baseline_group(FILE *out, const Config *cfg, size_t first, size
         if (ins[i].is_second_step)
             continue; /* folded into its parent's arm below */
         if (i + 1 < last && ins[i + 1].is_second_step) {
-            /* Both microsteps of this PC are selected by the internal step bit;
-             * only the store half may advance the PC past the pair. */
-            fprintf(out, "'h%08X : begin if(msp_step) begin ", ins[i].pc);
-            emit_body(out, ins[i + 1].body, 0);
-            fprintf(out, " end else begin ");
-            /* The read half holds the PC and sets msp_step, so the same arm
-             * runs the store half on the following cycle.  The top-of-block
-             * fallthrough default would advance it, so it is overridden here. */
-            fprintf(out, "%s <= %s; ", cfg->pc, cfg->pc);
-            emit_body(out, ins[i].body, 0);
-            fprintf(out, " end end\n");
-            ++i;
+            /* The head and its substeps share one architectural PC and are
+             * selected by msp_step: 0 is the head, k is substep k.  Only the
+             * last substep advances pc; the others hold it. */
+            size_t step;
+            fprintf(out, "'h%08X : begin case(msp_step)\n", ins[i].pc);
+            for (step = i; step < last; ++step) {
+                if (step != i && !ins[step].is_second_step)
+                    break;
+                fprintf(out, "  %d: begin ", (int)(step - i));
+                if (step == i)
+                    /* The head holds pc: the substeps own the advance. */
+                    fprintf(out, "%s <= %s; ", cfg->pc, cfg->pc);
+                emit_body(out, ins[step].body, 0);
+                fprintf(out, " end\n");
+            }
+            fprintf(out, "  default: begin %s <= %s; end\n", cfg->pc, cfg->pc);
+            fprintf(out, " endcase end\n");
+            while (i + 1 < last && ins[i + 1].is_second_step)
+                ++i;
             continue;
         }
         fprintf(out, "'h%08X : begin ", ins[i].pc);
@@ -3248,9 +3405,13 @@ static size_t msp_next_group(size_t first)
     size_t i = first;
     if (ins[i].is_second_step)
         return i + 1;
-    /* A paired read/store microstep is always its own two-arm group. */
-    if (i + 1 < ins_count && ins[i + 1].is_second_step)
-        return i + 2;
+    /* A head and all its substeps form one group selected by msp_step. */
+    if (i + 1 < ins_count && ins[i + 1].is_second_step) {
+        ++i;
+        while (i + 1 < ins_count && ins[i + 1].is_second_step)
+            ++i;
+        return i + 1;
+    }
     /* A memory transaction owns its state: the ready handshake cannot share a
      * cycle with anything else.  Control flow likewise ends a run. */
     if (ins[i].flags & (INS_MEMORY | INS_CONTROL))
