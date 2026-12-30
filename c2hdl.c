@@ -230,6 +230,10 @@ static int reg_used[32];
 static int msb = 31;
 static int unmapped_count;
 static size_t scheduled_groups;
+/* Set when --opt is used for MSP430: the state machine keeps `pc` as the state
+ * register and merges pure instruction runs instead of using dense mealy_state
+ * numbering (which MSP430's in-body pc handshakes do not fit). */
+static int msp_optimize;
 static uint32_t *opt1_live_out;
 static uint32_t *opt1_exact_masks;
 static uint32_t opt1_probe_mask;
@@ -1219,23 +1223,29 @@ static void translate_msp430(Instruction *item)
         if (!dst || dst->kind != MSP_OPERAND_REGISTER)
             msp_unsupported(item, "rotate needs a register destination");
         sb_init(&b);
+        /* The rotated-out bit is read before the destination is written, and the
+         * new value is computed in the carrier, so the arm is correct whether the
+         * writes are blocking (optimized chain) or not (baseline). */
+        /* Order matters for a blocking chain: the new value consumes the *old*
+         * carry, so the carrier is computed before C is overwritten, and C is
+         * taken from the destination before the destination is written. */
         if (left)
             /* RLA/RLC shift left: bit 15 rotates out into C, and the incoming
              * bit is 0 for RLA or the old carry for RLC. */
-            sb_printf(&b, "%s <= { %s[14:0], %s };", dst->text, dst->text,
+            sb_printf(&b, "msp_tmp = { %s[14:0], %s }; ", dst->text,
                       through_carry ? "sr_c" : "1'd0");
         else if (through_carry)
             /* RRC shifts right through the carry. */
-            sb_printf(&b, "%s <= { sr_c, %s[15:1] };", dst->text, dst->text);
+            sb_printf(&b, "msp_tmp = { sr_c, %s[15:1] }; ", dst->text);
         else
             /* RRA is an *arithmetic* right shift: the sign bit is replicated,
              * it is not a zero-filled logical shift. */
-            sb_printf(&b, "%s <= { %s[15], %s[15:1] };", dst->text, dst->text,
+            sb_printf(&b, "msp_tmp = { %s[15], %s[15:1] }; ", dst->text,
                       dst->text);
-        /* C receives the bit that rotated out: bit 15 going left, bit 0 going
-         * right.  The value is the pre-shift one, as these are clocked. */
         sb_printf(&b, "sr_c <= %s[%d]; ", dst->text, left ? 15 : 0);
-        sb_printf(&b, "sr_n <= %s[15]; sr_z <= (%s == 16'd0);", dst->text, dst->text);
+        sb_printf(&b, "%s <= msp_tmp; ", dst->text);
+        sb_printf(&b, "sr_n <= msp_tmp[15]; sr_z <= (msp_tmp == 16'd0);");
+        msp_mark_internal("msp_tmp");
         item->body = b.s;
         return;
     }
@@ -1248,14 +1258,19 @@ static void translate_msp430(Instruction *item)
             msp_unsupported(item, "inc/dec needs a register destination");
         reg = dst->text;
         sb_init(&b);
-        sb_printf(&b, "%s <= %s %s %s;", reg, reg, is_dec ? "-" : "+",
+        /* N/Z describe the result, so the new value goes through the carrier
+         * first: reading the register back after the write is wrong for a
+         * blocking chain and, with a non-blocking write, reads the old value. */
+        sb_printf(&b, "msp_tmp = %s %s %s; ", reg, is_dec ? "-" : "+",
                   word_step ? "2" : "1");
-        sb_printf(&b, "sr_n <= %s[15]; sr_z <= (%s == 16'd0); ", reg, reg);
+        sb_printf(&b, "%s <= msp_tmp; ", reg);
+        sb_printf(&b, "sr_n <= msp_tmp[15]; sr_z <= (msp_tmp == 16'd0); ");
         if (is_dec)
             sb_printf(&b, "sr_c <= ($unsigned(%s) > 16'd%s); ", reg,
                       word_step ? "2" : "1");
         else
             sb_printf(&b, "sr_c <= 1'b1; ");
+        msp_mark_internal("msp_tmp");
         item->body = b.s;
         return;
     }
@@ -2601,6 +2616,32 @@ static void emit_baseline_group(FILE *out, const Config *cfg, size_t first, size
     }
 }
 
+/* MSP430 --opt: keep `pc` as the state register and merge a straight-line run of
+ * pure instructions into one state.  The blocking assignments form the
+ * combinational dataflow chain; the shared fallthrough is replaced by an explicit
+ * branch to the next instruction's address. */
+static void emit_msp_optimized_group(FILE *out, const Config *cfg,
+                                     size_t first, size_t last)
+{
+    size_t i;
+    if (last <= first + 1 || ins[first].is_second_step ||
+        ins[first + 1].is_second_step ||
+        (ins[first].flags & (INS_MEMORY | INS_CONTROL))) {
+        emit_baseline_group(out, cfg, first, last);
+        return;
+    }
+    emit_debug(out, cfg, &ins[first]);
+    fprintf(out, "'h%08X : begin ", ins[first].pc);
+    for (i = first; i < last; ++i) {
+        if (i != first)
+            emit_debug(out, cfg, &ins[i]);
+        emit_body(out, ins[i].body, 1);
+        fputc(' ', out);
+    }
+    fprintf(out, "%s <= 'h%X; end\n", cfg->pc, ins[last - 1].next_pc);
+}
+
+
 static void emit_next_state(FILE *out, const Instruction *item, int blocking, const char *indent)
 {
     fprintf(out, "%smealy_state %s ", indent, blocking ? "=" : "<=");
@@ -3108,10 +3149,33 @@ static void emit_optimized_group(FILE *out, const Config *cfg, size_t first, siz
     fprintf(out, "    end\nend\n");
 }
 
+/* MSP430 optimized grouping: a pair of microsteps is one group, otherwise merge
+ * a straight-line run of pure non-control instructions. */
+static size_t msp_next_group(size_t first)
+{
+    size_t i = first;
+    if (ins[i].is_second_step)
+        return i + 1;
+    /* A paired read/store microstep is always its own two-arm group. */
+    if (i + 1 < ins_count && ins[i + 1].is_second_step)
+        return i + 2;
+    /* A memory transaction owns its state: the ready handshake cannot share a
+     * cycle with anything else.  Control flow likewise ends a run. */
+    if (ins[i].flags & (INS_MEMORY | INS_CONTROL))
+        return i + 1;
+    ++i;
+    while (i < ins_count && !ins[i].is_second_step && !ins[i].leader &&
+           !(ins[i].flags & (INS_MEMORY | INS_CONTROL)))
+        ++i;
+    return i;
+}
+
 static size_t next_group(size_t first)
 {
     size_t i = first;
     int memory_seen = 0;
+    if (msp_optimize)
+        return msp_next_group(first);
     /* A paired store half belongs to its parent's group: both share one
      * architectural PC and are selected by msp_step. */
     if (ins[i].is_second_step)
@@ -3150,14 +3214,16 @@ static void emit_program(FILE *out, const Config *cfg)
             max_group = last - first;
         if (has_memory)
             ++memory_groups;
-        if (use_optimized(cfg))
+        if (msp_optimize)
+            emit_msp_optimized_group(out, cfg, first, last);
+        else if (use_optimized(cfg))
             emit_optimized_group(out, cfg, first, last);
         else
             emit_baseline_group(out, cfg, first, last);
         ++groups;
         first = last;
     }
-    if (use_optimized(cfg))
+    if (use_optimized(cfg) || msp_optimize)
         fprintf(stderr, "c2hdl: %lu instructions -> %lu superstates, max %lu instructions/state, %lu memory superstates\n",
                 (unsigned long)ins_count, (unsigned long)groups,
                 (unsigned long)max_group, (unsigned long)memory_groups);
@@ -3925,6 +3991,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "c2hdl: --axi is not implemented for target %s\n", cfg.cpu);
         return 2;
     }
+    if (cfg.opt1 && target_is_msp430()) {
+        fprintf(stderr, "c2hdl: --opt1 is not implemented for target %s\n", cfg.cpu);
+        return 2;
+    }
 
     read_assembly(&cfg);
     if (cfg.debug_info) {
@@ -3932,6 +4002,7 @@ int main(int argc, char **argv)
         if (cfg.tb && !usable_c_variable_count())
             fprintf(stderr, "c2hdl: warning: no register-resident C variables found in debug info\n");
     }
+    msp_optimize = target_is_msp430() && cfg.optimize;
     scheduled_groups = 0;
     if (cfg.optimize) {
         size_t first = 0;
