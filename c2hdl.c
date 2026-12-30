@@ -459,6 +459,15 @@ static int target_uses_e_register_subset(void)
     return tgt && (tgt->id == TARGET_RV32E || tgt->id == TARGET_RV32EM);
 }
 
+/* The optimized emitter merges straight-line instruction groups, but it has no
+ * notion of a paired second microstep sharing one architectural PC, so MSP430
+ * uses the flat one-microstep-per-state shape in both --no-opt and --opt until
+ * that merger understands the pair. */
+static int use_optimized(const Config *cfg)
+{
+    return cfg->optimize && !target_is_msp430();
+}
+
 static int target_has_flags(void)
 {
     return tgt && tgt->flag_bits > 0;
@@ -1240,8 +1249,7 @@ static void translate_msp430(Instruction *item)
             sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
                       item->mem_of, item->mem_base, byte_form ? 1 : 2);
             sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
-            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; pc <= 'h%X; end",
-                      item->pc + MSP_STEP_PC_BIAS);
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; msp_step <= 1; end");
             item->body = b.s;
             return;
         }
@@ -1380,7 +1388,7 @@ static void translate_msp430(Instruction *item)
             if (!logical)
                 msp_flag_body(&b, "msp_tmp", "msp_ld", srcbuf.s, src_sign.s,
                               subtraction);
-            sb_printf(&b, "pc <= 'h%X; end", item->pc + MSP_STEP_PC_BIAS);
+            sb_printf(&b, "msp_step <= 1; end");
             item->body = b.s;
             free(srcbuf.s);
             free(src_sign.s);
@@ -1739,7 +1747,10 @@ static void read_assembly(const Config *cfg)
                 /* add_instruction() can realloc the array, so every value the
                  * paired step needs is copied out of the parent first. */
                 Instruction parent = ins[i];
-                Instruction *step = add_instruction(parent.pc + MSP_STEP_PC_BIAS);
+                Instruction pair;
+                Instruction *step = &pair;
+                memset(step, 0, sizeof(*step));
+                step->pc = parent.pc;
                 step->is_second_step = 1;
                 step->parent_pc = parent.pc;
                 step->successor_pc = parent.next_pc;
@@ -1769,7 +1780,7 @@ static void read_assembly(const Config *cfg)
                               step->second_of, step->second_base,
                               step->second_wdata[0] ? step->second_wdata : "msp_ld");
                     sb_printf(&sb2, "else if(valid && !ready) begin pc <= pc; end ");
-                    sb_printf(&sb2, "else if(valid && ready) begin valid <= 0; pc <= 'h%X; end",
+                    sb_printf(&sb2, "else if(valid && ready) begin valid <= 0; msp_step <= 0; pc <= 'h%X; end",
                               step->successor_pc);
                     step->body = sb2.s;
                 }
@@ -1777,6 +1788,18 @@ static void read_assembly(const Config *cfg)
                 /* The second half needs the carrier too, or the register file
                  * would not declare it. */
                 mark_register("msp_tmp");
+                /* Insert the pair directly after its parent so the baseline
+                 * emitter's "parent + following instruction" fold picks the
+                 * right one; appending would pair it with a later parent. */
+                if (ins_count == ins_cap) {
+                    ins_cap = ins_cap ? ins_cap * 2 : 128;
+                    ins = xrealloc(ins, ins_cap * sizeof(*ins));
+                }
+                memmove(&ins[i + 2], &ins[i + 1],
+                        (ins_count - (i + 1)) * sizeof(*ins));
+                ins[i + 1] = pair;
+                ++ins_count;
+                ++i;
             }
         }
         /* Re-derive the sequential addresses now that the paired steps exist. */
@@ -2229,6 +2252,9 @@ static void emit_declared_registers(FILE *out)
     /* The condition codes are one bit each, not data-width registers. */
     if (target_has_flags())
         fprintf(out, "reg sr_n, sr_z, sr_c, sr_v;\n");
+    /* Selects which microstep of a paired architectural PC is active. */
+    if (target_is_msp430())
+        fprintf(out, "reg msp_step;\n");
 }
 
 static void emit_axi_port_list(FILE *out)
@@ -2322,7 +2348,7 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "input %s, %s;\n", cfg->clk, cfg->rstb);
     fprintf(out, "input %s;\n", cfg->setb);
     fprintf(out, "output reg %s;\n", cfg->idle);
-    fprintf(out, cfg->optimize ? "output wire [%d:0] %s;\n" : "output reg [%d:0] %s;\n",
+    fprintf(out, use_optimized(cfg) ? "output wire [%d:0] %s;\n" : "output reg [%d:0] %s;\n",
             pc_bits - 1, cfg->pc);
     fprintf(out, "input [%d:0] %s0;\n", pc_bits - 1, cfg->pc);
     if (cfg->axi) {
@@ -2350,21 +2376,23 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "wire [15:0] rdata_h = rdata;\n");
     fprintf(out, "wire [ 7:0] rdata_b = rdata;\n");
     emit_declared_registers(out);
-    if (cfg->optimize)
+    if (use_optimized(cfg))
         emit_state_mapping(out, cfg, pc_bits);
     fprintf(out, "always@(negedge %s or posedge %s) begin\n", cfg->rstb, cfg->clk);
     fprintf(out, "  if(!%s) begin\n", cfg->rstb);
     fprintf(out, "    zero <= %d'd0;\n", msb + 1);
     if (target_has_flags())
         fprintf(out, "    sr_n <= 1'b0; sr_z <= 1'b0; sr_c <= 1'b0; sr_v <= 1'b0;\n");
+    if (target_is_msp430())
+        fprintf(out, "    msp_step <= 1'b0;\n");
     fprintf(out, "    %s <= 1;\n", cfg->idle);
     fprintf(out, "    valid <= 0;\n    write <= 0;\n    size <= 0;\n    addr = 0;\n");
-    if (cfg->optimize)
+    if (use_optimized(cfg))
         fprintf(out, "    mealy_state <= 0;\n");
     fprintf(out, "  end\n");
     fprintf(out, "  else begin\n    zero <= %d'd0;\n", msb + 1);
     fprintf(out, "    if(!%s) begin\n", cfg->setb);
-    if (cfg->optimize)
+    if (use_optimized(cfg))
         fprintf(out, "      mealy_state <= (%s0 == %s%s) ? MEALY_RETURN : (%s0 > 'h%X) ? MEALY_SENTINEL : mealy_arch_state(%s0);\n",
                 cfg->pc, reg_names[entry_register_index()], initial_suffix(),
                 cfg->pc, max_pc, cfg->pc);
@@ -2372,9 +2400,11 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
         fprintf(out, "      %s <= (%s0 > 'h%X) ? 'h%X + %d : %s0;\n",
                 cfg->pc, cfg->pc, max_pc, max_pc, sentinel_step(), cfg->pc);
     emit_initial_registers(out);
+    if (target_is_msp430())
+        fprintf(out, "      msp_step <= 1'b0;\n");
     fprintf(out, "      %s <= 0;\n    end\n", cfg->idle);
     fprintf(out, "    else if(!%s) begin\n", cfg->idle);
-    if (cfg->optimize)
+    if (use_optimized(cfg))
         fprintf(out, "      // c2hdl: every optimized superstate assigns its successor explicitly\n");
     else
         fprintf(out, "      %s <= (%s > 'h%X) ? 'h%X + %d : %s + %d;\n",
@@ -2382,12 +2412,12 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
                 sentinel_step());
     fprintf(out, "      if(%s == %s%s) %s <= 1;\n", cfg->pc,
             reg_names[entry_register_index()], initial_suffix(), cfg->idle);
-    fprintf(out, cfg->optimize ? "      case(mealy_state)\n" : "      case(%s)\n", cfg->pc);
+    fprintf(out, use_optimized(cfg) ? "      case(mealy_state)\n" : "      case(%s)\n", cfg->pc);
 }
 
 static void emit_footer(FILE *out, const Config *cfg)
 {
-    if (cfg->optimize)
+    if (use_optimized(cfg))
         fprintf(out, "        default : mealy_state <= mealy_state;\n");
     else
         fprintf(out, "        default : %s <= %s;\n", cfg->pc, cfg->pc);
@@ -2427,39 +2457,46 @@ static void emit_debug(FILE *out, const Config *cfg, const Instruction *item)
 /* The case label of a paired store half.  It shares the parent's architectural
  * PC but must not collide with the parent's label, so the internal step index is
  * appended and the dense state table still maps one PC to one instruction. */
-static void emit_second_step_label(FILE *out, const Instruction *item)
+/* The shared fallthrough of a state: advance by this instruction's own length.
+ * RISC-V keeps its "+4 default" form; variable-length targets emit it always. */
+static void emit_baseline_fallthrough(FILE *out, const Config *cfg,
+                                      const Instruction *item)
 {
-    /* The body assigns the successor in its ready branch; doing it here as well
-     * would be overridden by the !valid branch's hold. */
-    fprintf(out, "'h%08X : begin ", item->pc);
+    if (target_is_riscv()) {
+        if (item->next_pc != item->pc + 4)
+            fprintf(out, "%s <= %s + %u; ", cfg->pc, cfg->pc,
+                    item->next_pc - item->pc);
+    } else {
+        fprintf(out, "%s <= %s + %u; ", cfg->pc, cfg->pc,
+                item->next_pc - item->pc);
+    }
 }
+
 
 static void emit_baseline_group(FILE *out, const Config *cfg, size_t first, size_t last)
 {
     size_t i;
     for (i = first; i < last; ++i) {
         emit_debug(out, cfg, &ins[i]);
-        if (ins[i].is_second_step) {
-            /* The paired store keeps its parent's architectural PC but needs a
-             * label of its own, since two case labels cannot share one value. */
-            emit_second_step_label(out, &ins[i]);
-            /* Built with '=' but emitted as a clocked assignment, exactly like
-             * any other baseline body. */
+        if (ins[i].is_second_step)
+            continue; /* folded into its parent's arm below */
+        if (i + 1 < last && ins[i + 1].is_second_step) {
+            /* Both microsteps of this PC are selected by the internal step bit;
+             * only the store half may advance the PC past the pair. */
+            fprintf(out, "'h%08X : begin if(msp_step) begin ", ins[i].pc);
+            emit_body(out, ins[i + 1].body, 0);
+            fprintf(out, " end else begin ");
+            /* The read half holds the PC and sets msp_step, so the same arm
+             * runs the store half on the following cycle.  The top-of-block
+             * fallthrough default would advance it, so it is overridden here. */
+            fprintf(out, "%s <= %s; ", cfg->pc, cfg->pc);
             emit_body(out, ins[i].body, 0);
-            fprintf(out, " end\n");
+            fprintf(out, " end end\n");
+            ++i;
             continue;
         }
         fprintf(out, "'h%08X : begin ", ins[i].pc);
-        if (target_is_riscv()) {
-            if (ins[i].next_pc != ins[i].pc + 4)
-                fprintf(out, "%s <= %s + %u; ", cfg->pc, cfg->pc,
-                        ins[i].next_pc - ins[i].pc);
-        } else {
-            /* Instructions are not uniformly four bytes here, so the shared
-             * fallthrough default would be wrong for most states. */
-            fprintf(out, "%s <= %s + %u; ", cfg->pc, cfg->pc,
-                    ins[i].next_pc - ins[i].pc);
-        }
+        emit_baseline_fallthrough(out, cfg, &ins[i]);
         emit_body(out, ins[i].body, 0);
         fprintf(out, " end\n");
     }
@@ -2976,18 +3013,22 @@ static size_t next_group(size_t first)
 {
     size_t i = first;
     int memory_seen = 0;
-    /* A paired store half forms its own group: it is entered only after the read
-     * half completes, so it cannot share the read half's state. */
+    /* A paired store half belongs to its parent's group: both share one
+     * architectural PC and are selected by msp_step. */
     if (ins[i].is_second_step)
         return i + 1;
     while (i < ins_count) {
-        if (i > first && (ins[i].leader || (ins[i].flags & INS_LINK) ||
-                          (memory_seen && (ins[i].flags & INS_MEMORY))))
+        /* The paired store follows its parent immediately and shares the same
+         * architectural PC, so it is never split off. */
+        if (!ins[i].is_second_step && i > first &&
+            (ins[i].leader || (ins[i].flags & INS_LINK) ||
+             (memory_seen && (ins[i].flags & INS_MEMORY))))
             break;
         if (ins[i].flags & INS_MEMORY)
             memory_seen = 1;
         ++i;
-        if (ins[i - 1].flags & INS_CONTROL)
+        if ((ins[i - 1].flags & INS_CONTROL) &&
+            !(i < ins_count && ins[i].is_second_step))
             break;
     }
     return i;
@@ -3010,14 +3051,14 @@ static void emit_program(FILE *out, const Config *cfg)
             max_group = last - first;
         if (has_memory)
             ++memory_groups;
-        if (cfg->optimize)
+        if (use_optimized(cfg))
             emit_optimized_group(out, cfg, first, last);
         else
             emit_baseline_group(out, cfg, first, last);
         ++groups;
         first = last;
     }
-    if (cfg->optimize)
+    if (use_optimized(cfg))
         fprintf(stderr, "c2hdl: %lu instructions -> %lu superstates, max %lu instructions/state, %lu memory superstates\n",
                 (unsigned long)ins_count, (unsigned long)groups,
                 (unsigned long)max_group, (unsigned long)memory_groups);
