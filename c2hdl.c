@@ -972,7 +972,8 @@ static void msp_operand_expr(const Instruction *item, const MspOperand *op,
  * The carry sum is widened to 17 bits before comparing: a plain 16-bit add
  * truncates and would make C permanently zero. */
 static void msp_flag_body_width(StrBuf *b, const char *result, const char *left,
-                                const char *right, const char *right_sign,
+                                const char *right, const char *right_byte,
+                                const char *right_sign,
                                 int subtraction, int byte_form)
 {
     int msb = byte_form ? 7 : 15;
@@ -980,11 +981,11 @@ static void msp_flag_body_width(StrBuf *b, const char *result, const char *left,
         sb_printf(b, "sr_n <= %s[7]; ", result);
         sb_printf(b, "sr_z <= (%s[7:0] == 8'd0); ", result);
         if (subtraction)
-            sb_printf(b, "sr_c <= ($unsigned(%s[7:0]) >= $unsigned(%s[7:0])); ",
-                      left, right);
+            sb_printf(b, "sr_c <= ($unsigned(%s[7:0]) >= $unsigned(%s)); ",
+                      left, right_byte);
         else
-            sb_printf(b, "sr_c <= ({1'b0,%s[7:0]} + {1'b0,%s[7:0]}) > 9'h0ff; ",
-                      left, right);
+            sb_printf(b, "sr_c <= ({1'b0,%s[7:0]} + {1'b0,%s}) > 9'h0ff; ",
+                      left, right_byte);
         sb_printf(b, "sr_v <= (%s[7] != %s) && (%s[7] != %s[7]); ",
                   left, right_sign, left, result);
         return;
@@ -1409,7 +1410,7 @@ static void translate_msp430(Instruction *item)
     /* addc/subc are add/sub with the carry bit folded into the second operand,
      * so the result expression adds or subtracts sr_c as well. */
     subtraction = streq(op, "sub") || streq(op, "subc");
-    logical = op_in(op, (const char *const[]){"and", "bis", "xor", NULL}) != 0;
+    logical = op_in(op, (const char *const[]){"and", "bis", "bic", "xor", NULL}) != 0;
     if (streq(op, "cmp")) {
         subtraction = 1;
         logical = 0;
@@ -1417,12 +1418,14 @@ static void translate_msp430(Instruction *item)
     {
         StrBuf srcbuf;
         StrBuf src_sign;
+        StrBuf srcbyte;
         StrBuf dstbuf;
         StrBuf effect;
         int has_effect = 0;
         int fused_load = 0;
         sb_init(&srcbuf);
         sb_init(&src_sign);
+        sb_init(&srcbyte);
         sb_init(&dstbuf);
         sb_init(&effect);
         if (msp_operand_is_memory(src)) {
@@ -1436,13 +1439,18 @@ static void translate_msp430(Instruction *item)
             }
             sb_printf(&srcbuf, "%s", "msp_ld");
             sb_printf(&src_sign, "%s[15]", "msp_ld");
+            sb_printf(&srcbyte, "%s[7:0]", "msp_ld");
         } else {
             msp_operand_expr(item, src, &srcbuf);
-            if (src->kind == MSP_OPERAND_REGISTER)
+            if (src->kind == MSP_OPERAND_REGISTER) {
                 sb_printf(&src_sign, "%s[15]", src->text);
-            else {
+                sb_printf(&srcbyte, "%s[7:0]", src->text);
+            } else {
                 long long value = src->has_value ? src->value : 0;
                 sb_printf(&src_sign, "1'b%s", (value & 0x8000) ? "1" : "0");
+                /* No bit-select of an immediate literal, so the low byte is
+                 * emitted whole. */
+                sb_printf(&srcbyte, "8'h%02X", (unsigned)(value & 0xFF));
             }
         }
         if (dst && msp_operand_is_memory(dst) &&
@@ -1480,8 +1488,8 @@ static void translate_msp430(Instruction *item)
             /* The operation still updates the condition codes, exactly like its
              * register-destination form. */
             if (!logical)
-                msp_flag_body_width(&b, "msp_tmp", "msp_ld", srcbuf.s, src_sign.s,
-                                    subtraction, byte_form);
+                msp_flag_body_width(&b, "msp_tmp", "msp_ld", srcbuf.s, srcbyte.s,
+                                    src_sign.s, subtraction, byte_form);
             sb_printf(&b, "msp_step <= 1; end");
             item->body = b.s;
             free(srcbuf.s);
@@ -1507,6 +1515,9 @@ static void translate_msp430(Instruction *item)
             sb_printf(&result, "(%s & %s)", dstbuf.s, srcbuf.s);
         else if (streq(op, "bis"))
             sb_printf(&result, "(%s | %s)", dstbuf.s, srcbuf.s);
+        else if (streq(op, "bic"))
+            /* bic clears the bits set in the source: dst & ~src. */
+            sb_printf(&result, "(%s & ~%s)", dstbuf.s, srcbuf.s);
         else if (streq(op, "xor"))
             sb_printf(&result, "(%s ^ %s)", dstbuf.s, srcbuf.s);
         else
@@ -1527,8 +1538,8 @@ static void translate_msp430(Instruction *item)
         if (!streq(op, "cmp"))
             sb_printf(&b, "%s <= msp_tmp; ", dstbuf.s);
         if (!logical && (subtraction || streq(op, "add")))
-            msp_flag_body_width(&b, "msp_tmp", dstbuf.s, srcbuf.s, src_sign.s,
-                                subtraction, byte_form);
+            msp_flag_body_width(&b, "msp_tmp", dstbuf.s, srcbuf.s, srcbyte.s,
+                                src_sign.s, subtraction, byte_form);
         if (fused_load) {
             if (has_effect)
                 sb_printf(&b, "%s", effect.s);
@@ -1539,6 +1550,7 @@ static void translate_msp430(Instruction *item)
         item->body = b.s;
         free(srcbuf.s);
         free(src_sign.s);
+        free(srcbyte.s);
         free(dstbuf.s);
         free(effect.s);
         free(result.s);
