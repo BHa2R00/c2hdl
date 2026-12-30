@@ -18,6 +18,9 @@
 #define MAX_ARGS 8
 #define BODY_CAP 256
 #define REG_COUNT 31
+#define MSP_REG_COUNT 20
+#define MSP_OPERAND_MAX 2
+#define ARM_REG_COUNT 16
 #define PROBE_NAME_CAP 256
 
 #define INS_MEMORY 1u
@@ -84,12 +87,91 @@ typedef struct {
     int axi;
 } Config;
 
+/* Target description.  Everything that used to be a hardwired RISC-V constant
+ * now reads from the selected spec, so the RISC-V initializers below reproduce
+ * the previous single-target behaviour exactly. */
+typedef enum {
+    TARGET_RV32E, TARGET_RV32EM, TARGET_RV32I, TARGET_RV32IM, TARGET_RV64I,
+    TARGET_MSP430, TARGET_ARM
+} TargetId;
+
+typedef struct {
+    TargetId id;
+    const char *name;
+    const char *display;
+    int data_bits;
+    int data_msb;
+    int reg_count;
+    const char *const *reg_names;
+    const char *const *reg_aliases;
+    const char *const *dwarf_registers;
+    int zero_register;
+    int entry_register;
+    int stack_register;
+    int argument_register;
+    int link_register;
+    int sentinel_step;
+    int flag_bits;
+    int supports_axi;
+} TargetSpec;
+
+static const char *const rv_reg_names[REG_COUNT] = {
+    "ra", "sp", "gp", "tp", "t0", "t1", "t2", "t3",
+    "t4", "t5", "t6", "s0", "s1", "s2", "s3", "s4",
+    "s5", "s6", "s7", "s8", "s9", "s10", "s11", "a0",
+    "a1", "a2", "a3", "a4", "a5", "a6", "a7"
+};
+
+static const char *const rv_no_alias[REG_COUNT] = {
+    "", "", "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", ""
+};
+
+static const char *const rv_dwarf_registers[32] = {
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2",
+    "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
+    "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7",
+    "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"
+};
+
+/* MSP430: 16-bit data over byte-incrementing addresses.  r0 is the program
+ * counter and r1 the stack pointer; r2/r3 are the status register and the
+ * constant generator, which objdump never names as real operands.  msp_ret,
+ * msp_tmp, msp_ld and msp_entry are internal carriers, not architectural
+ * registers, so GCC never emits them. */
+static const char *const msp430_reg_names[MSP_REG_COUNT] = {
+    "r0", "r1", "r2", "r3",
+    "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11",
+    "r12", "r13", "r14", "r15",
+    "msp_ret", "msp_tmp", "msp_ld", "msp_entry"
+};
+
+static const char *const msp430_no_alias[MSP_REG_COUNT] = {
+    "", "", "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", ""
+};
+
+/* ARMv4T A32: r0..r12 are general, r13 the stack pointer, r14 the link
+ * register and r15 the program counter.  objdump may spell r10-r12 as ip, sl
+ * or fp. */
+static const char *const arm_reg_names[ARM_REG_COUNT] = {
+    "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
+};
+
+static const char *const arm_reg_aliases[ARM_REG_COUNT] = {
+    "", "", "", "", "", "", "", "",
+    "fp", "ip", "sl", "", "", "sp", "lr", "pc"
+};
+
 static Instruction *ins;
 static size_t ins_count;
 static size_t ins_cap;
 static uint32_t *labels;
 static size_t label_count;
 static size_t label_cap;
+static const TargetSpec *tgt;
 static int reg_used[32];
 static int msb = 31;
 static int unmapped_count;
@@ -98,12 +180,7 @@ static CVariable *c_variables;
 static size_t c_variable_count;
 static size_t c_variable_cap;
 
-static const char *const reg_names[REG_COUNT] = {
-    "ra", "sp", "gp", "tp", "t0", "t1", "t2", "t3",
-    "t4", "t5", "t6", "s0", "s1", "s2", "s3", "s4",
-    "s5", "s6", "s7", "s8", "s9", "s10", "s11", "a0",
-    "a1", "a2", "a3", "a4", "a5", "a6", "a7"
-};
+static const char *const *reg_names = rv_reg_names;
 
 static void die(const char *message)
 {
@@ -219,12 +296,115 @@ static int op_in(const char *op, const char *const *list)
     return 0;
 }
 
-static int register_index(const char *name, int rv32e)
+/* One spec per accepted RISC-V name.  The 32E members share the register
+ * layout; only the register_index() subset check and the rv64i data width
+ * differ.  These initializers are the exact values that used to be hardwired. */
+#define RV_SPEC(ID, NAME, MSB) \
+    { ID, NAME, "RISC-V " NAME, MSB + 1, MSB, REG_COUNT, \
+      rv_reg_names, rv_no_alias, rv_dwarf_registers, \
+      0, 0, 1, 23, 0, 4, 0, 1 }
+
+static const TargetSpec spec_rv32e  = RV_SPEC(TARGET_RV32E,  "rv32e",  31);
+static const TargetSpec spec_rv32em = RV_SPEC(TARGET_RV32EM, "rv32em", 31);
+static const TargetSpec spec_rv32i  = RV_SPEC(TARGET_RV32I,  "rv32i",  31);
+static const TargetSpec spec_rv32im = RV_SPEC(TARGET_RV32IM, "rv32im", 31);
+static const TargetSpec spec_rv64i  = RV_SPEC(TARGET_RV64I,  "rv64i",  63);
+
+/* msp_ret carries a popped return address, msp_ld a fused memory operand and
+ * msp_entry the return sentinel; none is an architectural register. */
+static const TargetSpec spec_msp430 = {
+    TARGET_MSP430, "msp430", "MSP430 baseline", 16, 15, MSP_REG_COUNT,
+    msp430_reg_names, msp430_no_alias, NULL,
+    -1, MSP_REG_COUNT - 1, 1, -1, -1, 2, 4, 0
+};
+
+static const TargetSpec spec_arm = {
+    TARGET_ARM, "arm", "ARMv4T A32", 32, 31, ARM_REG_COUNT,
+    arm_reg_names, arm_reg_aliases, NULL,
+    -1, 15, 13, 0, 14, 4, 4, 0
+};
+
+static int select_target(const char *name)
+{
+    const TargetSpec *spec;
+    if (streq(name, "rv32e"))       spec = &spec_rv32e;
+    else if (streq(name, "rv32em")) spec = &spec_rv32em;
+    else if (streq(name, "rv32i"))  spec = &spec_rv32i;
+    else if (streq(name, "rv32im")) spec = &spec_rv32im;
+    else if (streq(name, "rv64i"))  spec = &spec_rv64i;
+    else if (streq(name, "msp430")) spec = &spec_msp430;
+    else if (streq(name, "arm") || streq(name, "armv4t-a32")) spec = &spec_arm;
+    else                            return 0;
+    tgt = spec;
+    msb = spec->data_msb;
+    reg_names = spec->reg_names;
+    return 1;
+}
+
+static int target_is_riscv(void)
+{
+    return tgt && tgt->id >= TARGET_RV32E && tgt->id <= TARGET_RV64I;
+}
+
+static int target_is_msp430(void)
+{
+    return tgt && tgt->id == TARGET_MSP430;
+}
+
+static int target_is_arm(void)
+{
+    return tgt && tgt->id == TARGET_ARM;
+}
+
+/* "_init" only for MSP430: its r1/r10 pair makes the bare "<reg>0" form
+ * ambiguous, while RISC-V keeps its historical names because the checked-in
+ * example testbenches bind them. */
+static const char *initial_suffix(void)
+{
+    return target_is_msp430() ? "_init" : "0";
+}
+
+static void emit_initial_port(FILE *out, const char *name)
+{
+    fprintf(out, "%s%s", name, initial_suffix());
+}
+
+/* Distance from the last instruction to the architectural sentinel.  MSP430
+ * instructions are not a uniform length, so a hardwired +4 would be wrong. */
+static int sentinel_step(void)
+{
+    return tgt && tgt->sentinel_step > 0 ? tgt->sentinel_step : 4;
+}
+
+static int reg_count(void)
+{
+    return tgt ? tgt->reg_count : REG_COUNT;
+}
+
+static int target_uses_e_register_subset(void)
+{
+    return tgt && (tgt->id == TARGET_RV32E || tgt->id == TARGET_RV32EM);
+}
+
+static int target_has_flags(void)
+{
+    return tgt && tgt->flag_bits > 0;
+}
+
+static int entry_register_index(void)
+{
+    return tgt && tgt->entry_register >= 0 ? tgt->entry_register : 0;
+}
+
+static int register_index(const char *name)
 {
     int i;
-    for (i = 0; i < REG_COUNT; ++i) {
-        if (streq(name, reg_names[i])) {
-            if (rv32e && ((i >= 7 && i <= 10) || (i >= 13 && i <= 22) || i >= 29))
+    int limit = reg_count();
+    for (i = 0; i < limit; ++i) {
+        const char *alias = tgt ? tgt->reg_aliases[i] : "";
+        if (streq(name, reg_names[i]) || (alias && *alias && streq(name, alias))) {
+            if (target_uses_e_register_subset() &&
+                ((i >= 7 && i <= 10) || (i >= 13 && i <= 22) || i >= 29))
                 return -1;
             return i;
         }
@@ -232,9 +412,9 @@ static int register_index(const char *name, int rv32e)
     return -1;
 }
 
-static void mark_register(const char *name, int rv32e)
+static void mark_register(const char *name)
 {
-    int index = register_index(name, rv32e);
+    int index = register_index(name);
     if (index >= 0)
         reg_used[index] = 1;
 }
@@ -612,13 +792,15 @@ static void read_assembly(const Config *cfg)
 {
     FILE *file = fopen(cfg->input, "r");
     char line[LINE_CAP];
-    int rv32e = streq(cfg->cpu, "rv32e") || streq(cfg->cpu, "rv32em");
     if (!file) {
         fprintf(stderr, "c2hdl: cannot open %s\n", cfg->input);
         exit(1);
     }
-    if (streq(cfg->cpu, "rv64i"))
-        msb = 63;
+    select_target(cfg->cpu);
+    if (!tgt) {
+        fprintf(stderr, "c2hdl: unsupported target: %s\n", cfg->cpu);
+        exit(2);
+    }
     while (fgets(line, sizeof(line), file)) {
         char *text = trim(line);
         char *semi;
@@ -665,7 +847,7 @@ static void read_assembly(const Config *cfg)
         rest = trim(p);
         normalize_args(item, rest);
         for (i = 0; i < item->argc; ++i)
-            mark_register(item->arg[i], rv32e);
+            mark_register(item->arg[i]);
         translate_instruction(item);
     }
     if (ferror(file))
@@ -684,7 +866,7 @@ static void read_assembly(const Config *cfg)
 static void add_c_location(CVariable *variable, uint32_t start, uint32_t end, int reg)
 {
     CLocation *location;
-    if (reg < 0 || reg >= REG_COUNT || end <= start)
+    if (reg < 0 || reg >= reg_count() || end <= start)
         return;
     if (variable->location_count == variable->location_cap) {
         variable->location_cap = variable->location_cap ? variable->location_cap * 2 : 4;
@@ -714,7 +896,7 @@ static void commit_c_variable(int kind, const char *function_name, const char *n
     variable->name = xstrdup(name);
     variable->has_location_list = has_list;
     variable->location_offset = location_offset;
-    if (reg >= 0 && reg < REG_COUNT)
+    if (reg >= 0 && reg < reg_count())
         add_c_location(variable, function_start, function_end, reg);
 }
 
@@ -726,22 +908,16 @@ static const char *readelf_value(char *text)
 
 static int parse_dwarf_register(const char *text)
 {
-    static const char *const dwarf_names[32] = {
-        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2",
-        "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
-        "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7",
-        "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"
-    };
     const char *op = strstr(text, "DW_OP_reg");
     char *end;
     long value;
-    if (!op)
+    if (!op || !tgt || !tgt->dwarf_registers)
         return -1;
     op += 9;
     value = strtol(op, &end, 10);
-    if (end == op || value < 1 || value > REG_COUNT)
+    if (end == op || value < 1 || value > 31)
         return -1;
-    return register_index(dwarf_names[value], 0);
+    return register_index(tgt->dwarf_registers[value]);
 }
 
 static int c_variable_usable(const CVariable *variable)
@@ -1081,7 +1257,7 @@ static void emit_state_mapping(FILE *out, const Config *cfg, int pc_bits)
 static void emit_register_ports(FILE *out, int initial)
 {
     int i;
-    for (i = 0; i < REG_COUNT; ++i)
+    for (i = 0; i < reg_count(); ++i)
         if (reg_used[i])
             fprintf(out, ", %s%s", reg_names[i], initial ? "0" : "");
 }
@@ -1089,7 +1265,7 @@ static void emit_register_ports(FILE *out, int initial)
 static void emit_initial_registers(FILE *out)
 {
     int i;
-    for (i = 0; i < REG_COUNT; ++i)
+    for (i = 0; i < reg_count(); ++i)
         if (reg_used[i])
             fprintf(out, "      %s <= %s0;\n", reg_names[i], reg_names[i]);
 }
@@ -1098,7 +1274,7 @@ static void emit_declared_registers(FILE *out)
 {
     int i;
     fprintf(out, "reg [%d:0] zero", msb);
-    for (i = 0; i < REG_COUNT; ++i)
+    for (i = 0; i < reg_count(); ++i)
         if (reg_used[i])
             fprintf(out, ", %s", reg_names[i]);
     fprintf(out, ";\n");
@@ -1211,7 +1387,7 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
         fprintf(out, "input ready;\n");
     }
     fprintf(out, "input [%d:0] ", msb);
-    for (i = 0; i < REG_COUNT; ++i) {
+    for (i = 0; i < reg_count(); ++i) {
         if (reg_used[i]) {
             fprintf(out, "%s%s0", first ? "" : ", ", reg_names[i]);
             first = 0;
@@ -1697,7 +1873,7 @@ static void emit_tb_model_body(FILE *out, const char *body)
                         "c_model_next_pc" : "c_model_pc");
             else if (streq(token, "zero"))
                 fputs("c_model_zero", out);
-            else if (register_index(token, 0) >= 0)
+            else if (register_index(token) >= 0)
                 fprintf(out, "c_model_%s", token);
             else if (streq(token, "LO") || streq(token, "HI"))
                 fprintf(out, "c_model_%s", token);
@@ -1726,7 +1902,7 @@ static void emit_tb_model_instruction(FILE *out, const Instruction *item)
     emit_tb_model_body(out, item->mem_base);
     fprintf(out, ");\n");
     fprintf(out, "      c_model_index = (c_model_addr - MEM_BASE) >> 2;\n");
-    rd = register_index(item->mem_rd, 0);
+    rd = register_index(item->mem_rd);
     if (item->mem_load) {
         fprintf(out, "      c_model_load = c_model_mem[c_model_index] >> (8*c_model_addr[1:0]);\n");
         if (rd >= 0) {
@@ -1796,7 +1972,7 @@ static void emit_tb_c_model(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "reg [31:0] c_model_addr, c_model_load, c_model_mask;\n");
     fprintf(out, "reg [31:0] c_model_index;\nreg [31:0] c_model_mem [0:MEM_WORDS-1];\n");
     fprintf(out, "reg [31:0] c_model_zero, c_model_LO, c_model_HI;\n");
-    for (reg = 0; reg < REG_COUNT; ++reg)
+    for (reg = 0; reg < reg_count(); ++reg)
         fprintf(out, "reg [31:0] c_model_%s;\n", reg_names[reg]);
     fprintf(out, "reg c_model_initialized = 0;\nreg c_model_do_step;\n");
     fprintf(out, "reg [PC_BITS-1:0] c_model_entry;\ninteger c_model_init_index;\n\n");
@@ -1849,7 +2025,7 @@ static void emit_tb_c_model(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "    c_model_do_step = !c_model_memory_entry(pc) || (valid && ready);\n");
     fprintf(out, "    if (!c_model_initialized) begin\n");
     fprintf(out, "      c_model_pc = pc;\n      c_model_zero = 0; c_model_LO = 0; c_model_HI = 0;\n");
-    for (reg = 0; reg < REG_COUNT; ++reg) {
+    for (reg = 0; reg < reg_count(); ++reg) {
         if (reg_used[reg])
             fprintf(out, "      c_model_%s = dut.%s;\n", reg_names[reg], reg_names[reg]);
         else
@@ -1860,7 +2036,7 @@ static void emit_tb_c_model(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "      c_model_initialized = 1;\n    end\n");
     fprintf(out, "    #1;\n    if (c_model_do_step) begin\n      c_model_step(c_model_entry);\n      #1; // settle combinational C probes after the reference update\n");
     fprintf(out, "      assert (pc === c_model_pc) else $fatal(1,\"C behavior PC mismatch at ASM:\\n%%s\", asm_line(c_model_entry));\n");
-    for (reg = 0; reg < REG_COUNT; ++reg)
+    for (reg = 0; reg < reg_count(); ++reg)
         if (reg_used[reg])
             fprintf(out, "      assert (dut.%s === c_model_%s) else $fatal(1,\"C behavior register %s mismatch at ASM:\\n%%s\", asm_line(c_model_entry));\n",
                     reg_names[reg], reg_names[reg], reg_names[reg]);
@@ -1909,7 +2085,7 @@ static void emit_testbench(const Config *cfg, int pc_bits)
         fprintf(out, "wire [31:0] addr, wdata;\nwire [2:0] size;\nwire valid, write;\n");
         fprintf(out, "reg [31:0] rdata = 0;\nreg ready = 0;\n");
     }
-    for (i = 0; i < REG_COUNT; ++i)
+    for (i = 0; i < reg_count(); ++i)
         if (reg_used[i])
             fprintf(out, "reg [31:0] %s0;\n", reg_names[i]);
     fprintf(out, "\n%s dut (\n", cfg->top);
@@ -1925,7 +2101,7 @@ static void emit_testbench(const Config *cfg, int pc_bits)
         fprintf(out, ", .addr(addr), .size(size),\n");
         fprintf(out, "  .valid(valid), .write(write), .wdata(wdata), .rdata(rdata), .ready(ready)");
     }
-    for (i = 0; i < REG_COUNT; ++i)
+    for (i = 0; i < reg_count(); ++i)
         if (reg_used[i])
             fprintf(out, ",\n  .%s0(%s0)", reg_names[i], reg_names[i]);
     fprintf(out, "\n);\n\n");
@@ -1999,7 +2175,7 @@ static void emit_testbench(const Config *cfg, int pc_bits)
     fprintf(out, "initial begin\n");
     fprintf(out, "  for (init_index = 0; init_index < MEM_WORDS; init_index = init_index + 1) mem[init_index] = 0;\n");
     fprintf(out, "  pc0 = PC0;\n");
-    for (i = 0; i < REG_COUNT; ++i) {
+    for (i = 0; i < reg_count(); ++i) {
         if (!reg_used[i])
             continue;
         if (i == 0)
@@ -2127,10 +2303,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "c2hdl: -tb requires -o so the testbench can include the HDL file\n");
         return 2;
     }
-    if (!streq(cfg.cpu, "rv32e") && !streq(cfg.cpu, "rv32em") &&
-        !streq(cfg.cpu, "rv32i") && !streq(cfg.cpu, "rv32im") &&
-        !streq(cfg.cpu, "rv64i")) {
+    if (!select_target(cfg.cpu)) {
         fprintf(stderr, "c2hdl: unsupported target: %s\n", cfg.cpu);
+        return 2;
+    }
+    if (cfg.axi && !tgt->supports_axi) {
+        fprintf(stderr, "c2hdl: --axi is not implemented for target %s\n", cfg.cpu);
         return 2;
     }
 
