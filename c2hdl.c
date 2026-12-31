@@ -449,13 +449,13 @@ static const TargetSpec spec_rv64i  = RV_SPEC(TARGET_RV64I,  "rv64i",  63);
 static const TargetSpec spec_msp430 = {
     TARGET_MSP430, "msp430", "MSP430 baseline", 16, 15, MSP_REG_COUNT,
     msp430_reg_names, msp430_no_alias, NULL,
-    -1, MSP_ENTRY_REG, 1, -1, -1, 2, 4, 0
+    -1, MSP_ENTRY_REG, 1, -1, -1, 2, 4, 1
 };
 
 static const TargetSpec spec_arm = {
     TARGET_ARM, "arm", "ARMv4T A32", 32, 31, ARM_REG_COUNT,
     arm_reg_names, arm_reg_aliases, NULL,
-    -1, 14, 13, -1, 14, 4, 4, 0
+    -1, 14, 13, -1, 14, 4, 4, 1
 };
 
 static int select_target(const char *name)
@@ -3941,7 +3941,12 @@ static void emit_axi_adapter_module(FILE *out, const Config *cfg)
     fprintf(out, "        busy <= 1; write_pending <= native_write; offset <= native_addr[1:0];\n");
     fprintf(out, "        if (native_write) begin\n");
     fprintf(out, "          ram_awaddr <= {native_addr[%d:2],2'b00}; ram_wdata <= native_wdata[31:0] << (8*native_addr[1:0]);\n", msb);
-    fprintf(out, "          ram_wstrb <= (native_size == 2 ? 4'b1111 : native_size == 1 ? 4'b0011 : 4'b0001) << native_addr[1:0];\n");
+    if (target_is_msp430())
+        /* MSP430 size is 1 for a byte and 2 for a 16-bit word, where the
+         * RISC-V targets use the log2 width code 0/1/2. */
+        fprintf(out, "          ram_wstrb <= ((native_size == 2 ? 4'b0011 : 4'b0001) << native_addr[1:0]);\n");
+    else
+        fprintf(out, "          ram_wstrb <= (native_size == 2 ? 4'b1111 : native_size == 1 ? 4'b0011 : 4'b0001) << native_addr[1:0];\n");
     fprintf(out, "          ram_awvalid <= 1; ram_wvalid <= 1; ram_bready <= 0; aw_sent <= 0; w_sent <= 0;\n");
     fprintf(out, "        end else begin\n");
     fprintf(out, "          ram_araddr <= {native_addr[%d:2],2'b00}; ram_arvalid <= 1; ram_rready <= 0;\n", msb);
@@ -5105,6 +5110,35 @@ static void emit_tb_msp_memory(FILE *out)
     fprintf(out, "    end\n  end\nend\n\n");
 }
 
+/* MSP430 AXI4-Lite slave.  The RAM keeps one 16-bit word per entry, the same
+ * packing the native-interface model uses, so a 32-bit AXI beat is assembled
+ * from two consecutive entries: lanes 0/1 are the low/high byte of word w and
+ * lanes 2/3 those of word w+1. */
+static void emit_tb_msp_axi_slave(FILE *out)
+{
+    fprintf(out, "wire mem_in_range = (addr >= MEM_BASE) && (addr < MEM_BASE + MEM_WORDS*2);\n");
+    fprintf(out, "wire axi_write_fire = ram_awvalid && ram_wvalid && ram_awready && ram_wready;\n");
+    fprintf(out, "wire [31:0] axi_write_index = (ram_awaddr - MEM_BASE) >> 1;\n");
+    fprintf(out, "wire [31:0] axi_read_index = (ram_araddr - MEM_BASE) >> 1;\n");
+    fprintf(out, "wire [15:0] axi_read_high = (axi_read_index + 1 < MEM_WORDS) ? mem[axi_read_index + 1][15:0] : 16'd0;\n");
+    fprintf(out, "always @(posedge clk) begin\n");
+    fprintf(out, "  if (!rstb) begin\n");
+    fprintf(out, "    ram_awready <= 1; ram_wready <= 1; ram_arready <= 1;\n");
+    fprintf(out, "    ram_bvalid <= 0; ram_rvalid <= 0; ram_bresp <= 0; ram_rresp <= 0; ram_rdata <= 0;\n");
+    fprintf(out, "  end else begin\n");
+    fprintf(out, "    if (ram_bvalid && ram_bready) begin ram_bvalid <= 0; ram_awready <= 1; ram_wready <= 1; end\n");
+    fprintf(out, "    if (axi_write_fire) begin\n");
+    fprintf(out, "      if (ram_wstrb[0]) mem[axi_write_index][7:0] <= ram_wdata[7:0];\n");
+    fprintf(out, "      if (ram_wstrb[1]) mem[axi_write_index][15:8] <= ram_wdata[15:8];\n");
+    fprintf(out, "      if (ram_wstrb[2]) mem[axi_write_index + 1][7:0] <= ram_wdata[23:16];\n");
+    fprintf(out, "      if (ram_wstrb[3]) mem[axi_write_index + 1][15:8] <= ram_wdata[31:24];\n");
+    fprintf(out, "      ram_bvalid <= 1; ram_bresp <= 0; ram_awready <= 0; ram_wready <= 0;\n");
+    fprintf(out, "    end\n");
+    fprintf(out, "    if (ram_rvalid && ram_rready) begin ram_rvalid <= 0; ram_arready <= 1; end\n");
+    fprintf(out, "    if (ram_arvalid && ram_arready) begin ram_rdata <= {axi_read_high, mem[axi_read_index][15:0]}; ram_rresp <= 0; ram_rvalid <= 1; ram_arready <= 0; end\n");
+    fprintf(out, "  end\nend\n\n");
+}
+
 static void emit_tb_model_body(FILE *out, const char *body)
 {
     const char *p = body;
@@ -5395,7 +5429,10 @@ static void emit_testbench(const Config *cfg, int pc_bits)
     if (target_is_msp430()) {
         /* Byte-addressed 16-bit data path: the RISC-V word-indexed model would
          * misalign odd addresses and widen every byte access. */
-        emit_tb_msp_memory(out);
+        if (cfg->axi)
+            emit_tb_msp_axi_slave(out);
+        else
+            emit_tb_msp_memory(out);
     } else if (cfg->axi) {
         fprintf(out, "wire mem_in_range = (addr >= MEM_BASE) && (addr < MEM_BASE + MEM_WORDS*4);\n");
         emit_tb_axi_slave(out);
