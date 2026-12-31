@@ -219,8 +219,14 @@ dense `mealy_state` numbering.
 | `-t` / `-arch` | State | Data | Endianness | Memory | `--opt` | `--opt1` | `--axi` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `rv32e`, `rv32em`, `rv32i`, `rv32im`, `rv64i` | dense `mealy_state` | 32/64-bit | little | `lw/lh/lb` + signed/unsigned | yes | yes | yes |
-| `msp430` | flat `pc`, one microstep per state | 16-bit | little | `.w`/`.b` at byte addresses | pure runs merged | rejected | rejected |
-| `arm` (`armv4t-a32`) | flat `pc`, one microstep per state | 32-bit | little | word/halfword/byte, signed loads | pure runs merged | rejected | rejected |
+| `msp430` | flat `pc`, one microstep per state | 16-bit | little | `.w`/`.b` at byte addresses | pure runs merged | rejected | yes |
+| `arm` (`armv4t-a32`) | flat `pc`, one microstep per state | 32-bit | little | word/halfword/byte, signed loads | pure runs merged | rejected | yes |
+
+`--axi` uses the same AXI4-Lite adapter on every target. ARM's 32-bit data path,
+byte lanes and size codes (log2 width) are already what the adapter expects;
+MSP430's native `size` is a byte count (1 or 2) rather than a log2 code, so its
+write strobe is mapped per target and the testbench slave assembles a 32-bit
+beat from two consecutive 16-bit RAM entries.
 
 **ARM** is the ARMv4T A32 state only: fixed 32-bit instructions, AAPCS, soft
 float, `-march=armv4t -marm`. Supported instruction forms are `and/eor/sub/rsb/
