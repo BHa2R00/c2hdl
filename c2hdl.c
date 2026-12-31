@@ -1286,10 +1286,10 @@ static void translate_msp430(Instruction *item)
         sb_printf(&b, "valid <= 1; write <= %d; size <= %d; ", is_push,
                   byte_form ? 1 : 2);
         if (is_push)
-            sb_printf(&b, "wdata <= %s; ",
-                      byte_form ? "{8'd0, " : "");
-        if (is_push && byte_form)
-            sb_printf(&b, "%s[7:0]}", src->text);
+            /* PUSH.B stores only the low byte; the testbench RAM applies the
+             * single-byte write from wdata[7:0]. */
+            sb_printf(&b, "wdata <= %s%s%s; ", byte_form ? "{8'd0, " : "",
+                      src->text, byte_form ? "[7:0]}" : "");
         sb_printf(&b, "pc <= pc; end else if(valid && !ready) begin pc <= pc; end ");
         sb_printf(&b, "else if(valid && ready) begin valid <= 0; ");
         if (!is_push)
