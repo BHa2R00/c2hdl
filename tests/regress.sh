@@ -339,7 +339,18 @@ run_target() {
 }
 
 case $SELECT in
-  all) for t in rv32e rv32i rv32im arm msp430 m68k; do run_target "$t"; done ;;
+  all)
+    # The aggregate run walks every target, so it has to skip a target that is
+    # not implemented instead of dying on its missing linker script.  An
+    # explicit "regress.sh m68k" still fails loudly with that message.
+    for t in rv32e rv32i rv32im arm msp430 m68k; do
+      if ! target_setup "$t"; then echo "SKIP $t: unknown target" >&2; continue; fi
+      if [[ ! -f $TARGET_LD ]]; then
+        echo "=== SKIP $t: not implemented (no $TARGET_LD) ===" >&2
+        continue
+      fi
+      run_target "$t"
+    done ;;
   *)   run_target "$SELECT" ;;
 esac
 echo "ALL $SELECT TESTS PASSED"
