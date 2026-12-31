@@ -310,9 +310,15 @@ run_one() {
       fi
     done
     local log="$work/$variant/convert.log"
-    [[ -f $log ]] || continue
+    local simlog="$work/$variant/sim.log"
+    # A variant the target does not implement is skipped (rc 2) and produces
+    # neither log; report it as unsupported instead of reading missing files.
+    if [[ ! -f $log || ! -f $simlog ]]; then
+      reported+="$variant=unsupported | "
+      continue
+    fi
     local cycles
-    cycles=$(sed -n 's/^PASS: *\([0-9]*\) cycles/\1/p' "$work/$variant/sim.log" | tail -1)
+    cycles=$(sed -n 's/^PASS: *\([0-9]*\) cycles/\1/p' "$simlog" | tail -1)
     local stats
     stats=$(grep -E 'instructions ->|unoptimized Mealy|forwarded' "$log" | sed 's/^c2hdl: //' | tr '\n' ' ')
     reported+="$variant=$cycles:${stats% } | "
