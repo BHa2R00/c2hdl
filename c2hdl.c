@@ -1263,11 +1263,12 @@ static void translate_msp430(Instruction *item)
         item->flags |= INS_MEMORY;
         item->mem_load = !is_push;
         item->mem_write = is_push;
-        item->mem_size = 2;
+        item->mem_size = byte_form ? 1 : 2;
         copy_string(item->mem_base, ARG_CAP, msp_stack_register());
         copy_string(item->mem_of, ARG_CAP, "0");
         copy_string(item->mem_rd, ARG_CAP, src->text);
-        copy_string(item->mem_expr, ARG_CAP, "rdata_w");
+        copy_string(item->mem_expr, ARG_CAP,
+                    byte_form ? "{{8{1'b0}},rdata_b}" : "rdata_w");
         mark_register(msp_stack_register());
         mark_register(src->text);
         sb_init(&b);
@@ -1278,13 +1279,18 @@ static void translate_msp430(Instruction *item)
                       msp_stack_register());
         else
             sb_printf(&b, "addr = $signed(%s); ", msp_stack_register());
-        sb_printf(&b, "valid <= 1; write <= %d; size <= 2; ", is_push);
+        sb_printf(&b, "valid <= 1; write <= %d; size <= %d; ", is_push,
+                  byte_form ? 1 : 2);
         if (is_push)
-            sb_printf(&b, "wdata <= %s; ", src->text);
+            sb_printf(&b, "wdata <= %s; ",
+                      byte_form ? "{8'd0, " : "");
+        if (is_push && byte_form)
+            sb_printf(&b, "%s[7:0]}", src->text);
         sb_printf(&b, "pc <= pc; end else if(valid && !ready) begin pc <= pc; end ");
         sb_printf(&b, "else if(valid && ready) begin valid <= 0; ");
         if (!is_push)
-            sb_printf(&b, "%s <= rdata_w; %s <= %s + 2; ", src->text,
+            sb_printf(&b, "%s <= %s; %s <= %s + 2; ", src->text,
+                      byte_form ? "{{8{1'b0}},rdata_b}" : "rdata_w",
                       msp_stack_register(), msp_stack_register());
         sb_printf(&b, "end");
         item->body = b.s;
@@ -5527,10 +5533,12 @@ static void emit_testbench(const Config *cfg, int pc_bits)
         else
             fprintf(out, "  %s%s = 0;\n", reg_names[i], initial_suffix());
     }
-    if (target_is_msp430()) {
+    if (target_is_msp430() && reg_used[tgt->stack_register]) {
         /* The entry function is started directly, so it has no caller frame.
          * Seeding the stack top with the sentinel lets an unmatched ret idle the
-         * machine instead of jumping to whatever the scratch memory held. */
+         * machine instead of jumping to whatever the scratch memory held.  The
+         * port only exists when some instruction touches the stack pointer, so
+         * a fixture that never does must not reference it. */
         fprintf(out, "  mem[(%s%s - MEM_BASE) >> 1] = RA0;\n",
                 reg_names[tgt->stack_register], initial_suffix());
     }
