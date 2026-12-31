@@ -1093,8 +1093,12 @@ static void msp_flag_body_width(StrBuf *b, const char *result, const char *left,
     else
         sb_printf(b, "sr_c <= ({1'b0, %s} + {1'b0, %s} + %s) > 17'h0ffff; ",
                   left, right, cin);
-    sb_printf(b, "sr_v <= (%s[%d] != %s) && (%s[%d] != %s[%d]); ",
-              left, msb, right_sign, left, msb, result, msb);
+    /* Addition overflows when both operands share a sign that the result does
+     * not; subtraction when they differ and the result takes the source's
+     * sign.  A shared formula would report 0x7FFF + 1 as no overflow. */
+    sb_printf(b, "sr_v <= (%s[%d] %s %s) && (%s[%d] != %s[%d]); ",
+              left, msb, subtraction ? "!=" : "==", right_sign,
+              left, msb, result, msb);
 }
 
 
@@ -1439,11 +1443,14 @@ static void translate_msp430(Instruction *item)
             if (byte_form)
                 sb_printf(&b, "msp_tmp = {8'd0, msp_tmp[7:0]}; ");
             sb_printf(&b, "sr_n <= msp_tmp[15]; sr_z <= (msp_tmp == 16'd0); ");
-            if (is_dec)
+            if (is_dec) {
                 sb_printf(&b, "sr_c <= ($unsigned(msp_ld) > 16'd%s); ",
                           word_step ? "2" : "1");
-            else
+                sb_printf(&b, "sr_v <= (msp_ld[15] && !msp_tmp[15]); ");
+            } else {
                 sb_printf(&b, "sr_c <= 1'b1; ");
+                sb_printf(&b, "sr_v <= (!msp_ld[15] && msp_tmp[15]); ");
+            }
             sb_printf(&b, "msp_step <= 1; end");
             /* The store half is a separate microstep, so this state still owns
              * only the read transaction. */
@@ -1462,13 +1469,18 @@ static void translate_msp430(Instruction *item)
          * blocking chain and, with a non-blocking write, reads the old value. */
         sb_printf(&b, "msp_tmp = %s %s %s; ", reg, is_dec ? "-" : "+",
                   word_step ? "2" : "1");
-        sb_printf(&b, "%s <= msp_tmp; ", reg);
+        /* Flags before the write: under --opt the destination assignment is
+         * blocking, so afterwards <reg>[15] is the result, not the operand. */
         sb_printf(&b, "sr_n <= msp_tmp[15]; sr_z <= (msp_tmp == 16'd0); ");
-        if (is_dec)
+        if (is_dec) {
             sb_printf(&b, "sr_c <= ($unsigned(%s) > 16'd%s); ", reg,
                       word_step ? "2" : "1");
-        else
+            sb_printf(&b, "sr_v <= (%s[15] && !msp_tmp[15]); ", reg);
+        } else {
             sb_printf(&b, "sr_c <= 1'b1; ");
+            sb_printf(&b, "sr_v <= (!%s[15] && msp_tmp[15]); ", reg);
+        }
+        sb_printf(&b, "%s <= msp_tmp; ", reg);
         msp_mark_internal("msp_tmp");
         item->body = b.s;
         return;
@@ -1869,13 +1881,16 @@ static void translate_msp430(Instruction *item)
             /* The byte form clears the high byte, and a bit-select of the
              * parenthesised result above would not be legal Verilog. */
             sb_printf(&b, "msp_tmp = {8'd0, msp_tmp[7:0]}; ");
-        if (!streq(op, "cmp") && !streq(op, "bit"))
-            sb_printf(&b, "%s <= msp_tmp; ", dstbuf.s);
+        /* Flags first: the destination write is a blocking assignment under
+         * --opt, so after it the old destination value the carry/overflow
+         * formulas need would already be gone. */
         if (logical)
             msp_flag_logical(&b, "msp_tmp", byte_form);
         else if (subtraction || streq(op, "add"))
             msp_flag_body_width(&b, "msp_tmp", dstbuf.s, srcbuf.s, srcbyte.s,
                                 src_sign.s, subtraction, byte_form, carry);
+        if (!streq(op, "cmp") && !streq(op, "bit"))
+            sb_printf(&b, "%s <= msp_tmp; ", dstbuf.s);
         if (fused_load) {
             if (has_effect)
                 sb_printf(&b, "%s", effect.s);
