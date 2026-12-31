@@ -23,8 +23,8 @@
 #define MSP_REG_COUNT 21
 #define MSP_OPERAND_MAX 2
 /* Extra microsteps beyond the head: read source + read destination + store. */
-#define MSP_MAX_SUBSTEPS 2
-#define ARM_REG_COUNT 16
+#define MSP_MAX_SUBSTEPS 15
+#define ARM_REG_COUNT 15
 /* Reserved range for the internal states that perform the store half of a
  * memory-to-memory move.  They live above the image so they cannot collide with
  * a real instruction address. */
@@ -69,6 +69,8 @@ typedef struct {
     char rd[ARG_CAP];           /* load destination, empty -> msp_ld */
     char wdata[ARG_CAP];        /* store data, empty -> msp_tmp */
     char effect[BODY_CAP];      /* statements run when the transfer completes */
+    char custom[BODY_CAP * 3];  /* target-specific full body override */
+    int pc_load;                /* ARM: final substep redirects pc from rdata_w */
 } MspSubstep;
 
 typedef struct {
@@ -116,6 +118,10 @@ typedef struct {
     /* Byte length of this instruction.  A call must push the architectural
      * fallthrough address, and lowering runs before next_pc is assigned. */
     uint32_t length;
+    /* ARM deferred-lowering raw operand text (objdump text after the mnemonic)
+     * and whether --opt may fold this instruction into a blocking chain. */
+    char raw[256];
+    int arm_mergeable;
 } Instruction;
 
 typedef struct {
@@ -226,13 +232,17 @@ static const char *const msp430_no_alias[MSP_REG_COUNT] = {
  * or fp. */
 static const char *const arm_reg_names[ARM_REG_COUNT] = {
     "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7",
-    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14"
 };
 
 static const char *const arm_reg_aliases[ARM_REG_COUNT] = {
     "", "", "", "", "", "", "", "",
-    "fp", "ip", "sl", "", "", "sp", "lr", "pc"
+    "sb", "", "sl", "fp", "ip", "sp", "lr"
 };
+
+/* r15 is the architectural PC, which the generated module already exposes as
+ * the state register, so it is deliberately outside the general register file. */
+static int arm_register_index(const char *name);
 
 static Instruction *ins;
 static size_t ins_count;
@@ -255,6 +265,14 @@ static uint32_t opt1_probe_mask;
 static unsigned long opt1_forwarded;
 static unsigned long opt1_eliminated;
 static unsigned long opt1_changed_regions;
+/* Literal pools parsed from ARM .word directives, keyed by address. */
+typedef struct {
+    uint32_t address;
+    uint32_t value;
+} LiteralEntry;
+static LiteralEntry *arm_literals;
+static size_t arm_literal_count;
+static size_t arm_literal_cap;
 static CVariable *c_variables;
 static size_t c_variable_count;
 static size_t c_variable_cap;
@@ -393,6 +411,19 @@ static int op_in(const char *op, const char *const *list)
     return 0;
 }
 
+static int arm_register_index(const char *name)
+{
+    int i;
+    if (streq(name, "pc") || streq(name, "r15"))
+        return 15;
+    for (i = 0; i < ARM_REG_COUNT; ++i) {
+        if (streq(name, arm_reg_names[i]) ||
+            (arm_reg_aliases[i][0] && streq(name, arm_reg_aliases[i])))
+            return i;
+    }
+    return -1;
+}
+
 /* One spec per accepted RISC-V name.  The 32E members share the register
  * layout; only the register_index() subset check and the rv64i data width
  * differ.  These initializers are the exact values that used to be hardwired. */
@@ -407,18 +438,23 @@ static const TargetSpec spec_rv32i  = RV_SPEC(TARGET_RV32I,  "rv32i",  31);
 static const TargetSpec spec_rv32im = RV_SPEC(TARGET_RV32IM, "rv32im", 31);
 static const TargetSpec spec_rv64i  = RV_SPEC(TARGET_RV64I,  "rv64i",  63);
 
-/* msp_ret carries a popped return address, msp_ld a fused memory operand and
- * msp_entry the return sentinel; none is an architectural register. */
+/* msp_ret carries a popped return address, msp_tmp the ALU result, msp_ld a
+ * fused memory operand, msp_entry the return sentinel and msp_sum the loaded
+ * destination of a two-memory ALU; none is an architectural register.  The
+ * entry register is named explicitly rather than derived from the register
+ * count, so adding another carrier cannot silently move it. */
+#define MSP_ENTRY_REG 19
+
 static const TargetSpec spec_msp430 = {
     TARGET_MSP430, "msp430", "MSP430 baseline", 16, 15, MSP_REG_COUNT,
     msp430_reg_names, msp430_no_alias, NULL,
-    -1, MSP_REG_COUNT - 1, 1, -1, -1, 2, 4, 0
+    -1, MSP_ENTRY_REG, 1, -1, -1, 2, 4, 0
 };
 
 static const TargetSpec spec_arm = {
     TARGET_ARM, "arm", "ARMv4T A32", 32, 31, ARM_REG_COUNT,
     arm_reg_names, arm_reg_aliases, NULL,
-    -1, 15, 13, 0, 14, 4, 4, 0
+    -1, 14, 13, 0, 14, 4, 4, 0
 };
 
 static int select_target(const char *name)
@@ -448,12 +484,17 @@ static int target_is_msp430(void)
     return tgt && tgt->id == TARGET_MSP430;
 }
 
+static int target_is_arm(void)
+{
+    return tgt && tgt->id == TARGET_ARM;
+}
+
 /* "_init" only for MSP430: its r1/r10 pair makes the bare "<reg>0" form
  * ambiguous, while RISC-V keeps its historical names because the checked-in
  * example testbenches bind them. */
 static const char *initial_suffix(void)
 {
-    return target_is_msp430() ? "_init" : "0";
+    return (target_is_msp430() || target_is_arm()) ? "_init" : "0";
 }
 
 static void emit_initial_port(FILE *out, const char *name)
@@ -484,7 +525,7 @@ static int target_uses_e_register_subset(void)
  * that merger understands the pair. */
 static int use_optimized(const Config *cfg)
 {
-    return cfg->optimize && !target_is_msp430();
+    return cfg->optimize && !target_is_msp430() && !target_is_arm();
 }
 
 static int target_has_flags(void)
@@ -501,6 +542,8 @@ static int register_index(const char *name)
 {
     int i;
     int limit = reg_count();
+    if (target_is_arm())
+        return arm_register_index(name);
     for (i = 0; i < limit; ++i) {
         const char *alias = tgt ? tgt->reg_aliases[i] : "";
         if (streq(name, reg_names[i]) || (alias && *alias && streq(name, alias))) {
@@ -1781,10 +1824,1083 @@ static void translate_msp430(Instruction *item)
     msp_unsupported(item, "mnemonic not modelled by this backend");
 }
 
+/* ---------------------------------------------------------------- ARM
+ *
+ * Input is objdump -d [--no-show-raw-insn] for the ARMv4T A32 state.  A32 has
+ * fixed four-byte instructions, little-endian data and a 32-bit data path.
+ * '@' starts the objdump comment and '#' introduces a real immediate, so the
+ * RISC-V tokenizer cannot be reused.  r15 is the architectural program counter;
+ * an instruction that reads it observes pc+8.  The generated machine keeps the
+ * architectural address in the `pc` register (the flat scheme MSP430 also uses)
+ * and selects an instruction's microsteps with `msp_step`.
+ * ---------------------------------------------------------------- */
+
+static void arm_unsupported(const Instruction *item, const char *reason)
+{
+    fprintf(stderr, "c2hdl: unsupported ARM instruction at %08X: %s %s -- %s\n",
+            item ? item->pc : 0u, item ? item->op : "",
+            item ? item->raw : "", reason);
+    exit(1);
+}
+
+typedef struct {
+    char base[OP_CAP];
+    char cond[4];
+    int has_s;
+} ArmOpcode;
+
+static const char *const arm_cond_suffixes[] = {
+    "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc",
+    "hi", "ls", "ge", "lt", "gt", "le", NULL
+};
+
+static int arm_is_base(const char *name)
+{
+    static const char *const bases[] = {
+        "and", "eor", "sub", "rsb", "add", "adc", "sbc", "rsc",
+        "tst", "teq", "cmp", "cmn", "orr", "mov", "bic", "mvn",
+        "lsl", "lsr", "asr", "ror", "rrx",
+        "mul", "mla",
+        "ldr", "str", "ldrb", "strb", "ldrh", "strh", "ldrsb", "ldrsh",
+        "ldm", "ldmia", "ldmib", "ldmda", "ldmdb",
+        "stm", "stmia", "stmib", "stmda", "stmdb",
+        "push", "pop", "b", "bl", "bx", NULL
+    };
+    return op_in(name, bases);
+}
+
+/* GNU objdump prints the condition after the optional 's' ("addeq", "addseq",
+ * "subsne", "ldreq", "bllt").  The bare mnemonic is tried first so that "b",
+ * "bl", "ldr" and friends stay unambiguous. */
+static int arm_decode_opcode(const char *mnem, ArmOpcode *out)
+{
+    size_t len = strlen(mnem);
+    int i;
+    memset(out, 0, sizeof(*out));
+    if (arm_is_base(mnem)) {
+        copy_string(out->base, OP_CAP, mnem);
+        return 1;
+    }
+    if (len > 1 && mnem[len - 1] == 's') {
+        char trial[OP_CAP];
+        if (len < OP_CAP) {
+            memcpy(trial, mnem, len - 1);
+            trial[len - 1] = '\0';
+            if (arm_is_base(trial)) {
+                copy_string(out->base, OP_CAP, trial);
+                out->has_s = 1;
+                return 1;
+            }
+        }
+    }
+    for (i = 0; arm_cond_suffixes[i]; ++i) {
+        const char *c = arm_cond_suffixes[i];
+        size_t cl = strlen(c);
+        size_t bl;
+        char trial[OP_CAP];
+        if (len <= cl || !streq(mnem + len - cl, c))
+            continue;
+        bl = len - cl;
+        if (bl >= OP_CAP)
+            continue;
+        memcpy(trial, mnem, bl);
+        trial[bl] = '\0';
+        if (arm_is_base(trial)) {
+            copy_string(out->base, OP_CAP, trial);
+            copy_string(out->cond, sizeof(out->cond), c);
+            return 1;
+        }
+        if (bl > 1 && trial[bl - 1] == 's') {
+            trial[bl - 1] = '\0';
+            if (arm_is_base(trial)) {
+                copy_string(out->base, OP_CAP, trial);
+                out->has_s = 1;
+                copy_string(out->cond, sizeof(out->cond), c);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static const char *arm_cond_expression(const char *cond)
+{
+    if (!cond || !*cond)
+        return NULL;
+    if (streq(cond, "eq")) return "sr_z";
+    if (streq(cond, "ne")) return "(!sr_z)";
+    if (streq(cond, "cs") || streq(cond, "hs")) return "sr_c";
+    if (streq(cond, "cc") || streq(cond, "lo")) return "(!sr_c)";
+    if (streq(cond, "mi")) return "sr_n";
+    if (streq(cond, "pl")) return "(!sr_n)";
+    if (streq(cond, "vs")) return "sr_v";
+    if (streq(cond, "vc")) return "(!sr_v)";
+    if (streq(cond, "hi")) return "(sr_c && !sr_z)";
+    if (streq(cond, "ls")) return "((!sr_c) || sr_z)";
+    if (streq(cond, "ge")) return "(sr_n == sr_v)";
+    if (streq(cond, "lt")) return "(sr_n != sr_v)";
+    if (streq(cond, "gt")) return "((!sr_z) && (sr_n == sr_v))";
+    if (streq(cond, "le")) return "(sr_z || (sr_n != sr_v))";
+    return NULL;
+}
+
+static int arm_cond_begin(StrBuf *b, const char *cond)
+{
+    const char *expr = arm_cond_expression(cond);
+    if (expr) {
+        sb_printf(b, "if(%s) begin ", expr);
+        return 1;
+    }
+    return 0;
+}
+
+static void arm_cond_end(StrBuf *b, int guarded)
+{
+    if (guarded)
+        sb_printf(b, " end");
+}
+
+static int arm_literal_lookup(uint32_t address, uint32_t *value)
+{
+    size_t i;
+    for (i = 0; i < arm_literal_count; ++i)
+        if (arm_literals[i].address == address) {
+            *value = arm_literals[i].value;
+            return 1;
+        }
+    return 0;
+}
+
+static void arm_add_literal(uint32_t address, uint32_t value)
+{
+    if (arm_literal_count == arm_literal_cap) {
+        arm_literal_cap = arm_literal_cap ? arm_literal_cap * 2 : 32;
+        arm_literals = xrealloc(arm_literals,
+                                arm_literal_cap * sizeof(*arm_literals));
+    }
+    arm_literals[arm_literal_count].address = address;
+    arm_literals[arm_literal_count].value = value;
+    ++arm_literal_count;
+}
+
+static int arm_reg_of(const char *text)
+{
+    char buf[ARG_CAP];
+    copy_string(buf, ARG_CAP, text);
+    return arm_register_index(trim(buf));
+}
+
+static void arm_mark(int reg)
+{
+    if (reg >= 0 && reg < ARM_REG_COUNT)
+        mark_register(reg_names[reg]);
+}
+
+static void arm_span_copy(char *dst, size_t cap, const char *begin, const char *end)
+{
+    size_t n = (size_t)(end > begin ? end - begin : 0);
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(dst, begin, n);
+    dst[n] = '\0';
+}
+
+typedef struct {
+    char text[12][ARG_CAP];
+    int count;
+} ArmTokens;
+
+/* Split at commas that are not inside [...] or {...}. */
+static void arm_split_commas(const char *text, ArmTokens *t)
+{
+    const char *p = text;
+    int depth = 0;
+    t->count = 0;
+    while (*p && t->count < 12) {
+        const char *start = p;
+        char token[ARG_CAP];
+        char *tr;
+        while (*p) {
+            if (*p == '[' || *p == '{')
+                ++depth;
+            else if (*p == ']' || *p == '}')
+                --depth;
+            else if (*p == ',' && depth == 0)
+                break;
+            ++p;
+        }
+        arm_span_copy(token, sizeof(token), start, p);
+        tr = trim(token);
+        if (*tr)
+            copy_string(t->text[t->count++], ARG_CAP, tr);
+        if (*p == ',')
+            ++p;
+    }
+}
+
+typedef struct {
+    int given;   /* 0 none, 1 parsed, 2 invalid */
+    int type;    /* 0 lsl, 1 lsr, 2 asr, 3 ror, 4 rrx */
+    int is_reg;
+    int amount;
+    int reg;
+} ArmShift;
+
+static int arm_shift_type_of(const char *name)
+{
+    if (streq(name, "lsl")) return 0;
+    if (streq(name, "lsr")) return 1;
+    if (streq(name, "asr")) return 2;
+    if (streq(name, "ror")) return 3;
+    if (streq(name, "rrx")) return 4;
+    return -1;
+}
+
+static void arm_parse_shift_text(const char *text, ArmShift *sh)
+{
+    char name[16];
+    char rest[ARG_CAP];
+    const char *p = text;
+    size_t n = 0;
+    memset(sh, 0, sizeof(*sh));
+    while (*p && isalpha((unsigned char)*p) && n + 1 < sizeof(name))
+        name[n++] = *p++;
+    name[n] = '\0';
+    sh->type = arm_shift_type_of(name);
+    if (sh->type < 0) {
+        sh->given = 0;
+        return;
+    }
+    sh->given = 1;
+    if (sh->type == 4)
+        return;
+    while (*p == ' ' || *p == '\t')
+        ++p;
+    arm_span_copy(rest, sizeof(rest), p, p + strlen(p));
+    trim(rest);
+    if (*rest == '#') {
+        long long value;
+        sh->is_reg = 0;
+        if (!parse_integer(rest + 1, &value)) {
+            sh->given = 2;
+            return;
+        }
+        sh->amount = (int)value;
+    } else if (*rest) {
+        int reg = arm_register_index(rest);
+        if (reg < 0) {
+            sh->given = 2;
+            return;
+        }
+        sh->is_reg = 1;
+        sh->reg = reg;
+    } else {
+        sh->given = 2;
+    }
+}
+
+/* arm_op2 <- shifted value, arm_shc <- shifter carry out (or carry in). */
+static void arm_emit_shifter(StrBuf *b, const char *value_expr, const ArmShift *sh)
+{
+    if (!sh->given) {
+        sb_printf(b, "arm_op2 = %s; arm_shc = sr_c; ", value_expr);
+    } else if (sh->type == 4) {
+        sb_printf(b, "{arm_shc, arm_op2} = arm_shift_fn(%s, 3'd4, 8'd0, sr_c); ",
+                  value_expr);
+    } else if (sh->is_reg) {
+        sb_printf(b, "{arm_shc, arm_op2} = arm_shift_fn(%s, 3'd%d, %s[7:0], sr_c); ",
+                  value_expr, sh->type, reg_names[sh->reg]);
+    } else {
+        sb_printf(b, "{arm_shc, arm_op2} = arm_shift_fn(%s, 3'd%d, 8'd%d, sr_c); ",
+                  value_expr, sh->type, sh->amount);
+    }
+}
+
+/* Emit arm_op2/arm_shc for one operand string with an optional shift text.
+ * An immediate is direct; the ARM assembler encodes anything wider than 8
+ * bits rotated, in which case the rotated-out bit (bit 31) is the shifter
+ * carry, while an 8-bit immediate leaves the carry unchanged. */
+static void arm_emit_operand2(Instruction *item, StrBuf *b, const char *text,
+                              const char *shift_text)
+{
+    ArmShift sh;
+    char expr[ARG_CAP];
+    int reg;
+    if (text[0] == '#') {
+        long long value;
+        uint32_t v;
+        if (!parse_integer(text + 1, &value))
+            arm_unsupported(item, "unparsable immediate");
+        v = (uint32_t)value;
+        sb_printf(b, "arm_op2 = 32'h%08X; ", v);
+        if (v <= 0xFFu)
+            sb_printf(b, "arm_shc = sr_c; ");
+        else
+            sb_printf(b, "arm_shc = 1'b%c; ", (v & 0x80000000u) ? '1' : '0');
+        return;
+    }
+    reg = arm_reg_of(text);
+    if (reg < 0)
+        arm_unsupported(item, "operand is neither immediate nor register");
+    if (reg == 15) {
+        copy_string(expr, ARG_CAP, "(pc + 8)");
+    } else {
+        copy_string(expr, ARG_CAP, reg_names[reg]);
+        arm_mark(reg);
+    }
+    memset(&sh, 0, sizeof(sh));
+    if (shift_text) {
+        arm_parse_shift_text(shift_text, &sh);
+        if (sh.given != 1)
+            arm_unsupported(item, "unparsable shift operand");
+        if (sh.is_reg) {
+            if (sh.reg == 15)
+                arm_unsupported(item, "pc used as a shift amount");
+            arm_mark(sh.reg);
+        }
+    }
+    arm_emit_shifter(b, expr, &sh);
+}
+
+static void arm_dp(Instruction *item, const ArmOpcode *op, ArmTokens *t)
+{
+    const char *base = op->base;
+    int is_mov = streq(base, "mov") || streq(base, "mvn");
+    int is_test = streq(base, "tst") || streq(base, "teq");
+    int is_cmp = streq(base, "cmp") || streq(base, "cmn");
+    int setflags = op->has_s || is_test || is_cmp;
+    int arithmetic = 0;
+    int rd = -1, rn = -1, op2_index;
+    StrBuf b;
+    int guarded;
+
+    if (is_mov) {
+        if (t->count < 2)
+            arm_unsupported(item, "missing second operand");
+        rd = arm_reg_of(t->text[0]);
+        if (rd < 0)
+            arm_unsupported(item, "destination is not a register");
+        op2_index = 1;
+    } else if (is_test || is_cmp) {
+        if (t->count < 2)
+            arm_unsupported(item, "missing second operand");
+        rn = arm_reg_of(t->text[0]);
+        if (rn < 0)
+            arm_unsupported(item, "first operand is not a register");
+        op2_index = 1;
+    } else {
+        if (t->count < 2)
+            arm_unsupported(item, "missing second operand");
+        rd = arm_reg_of(t->text[0]);
+        if (rd < 0)
+            arm_unsupported(item, "destination is not a register");
+        if (t->count >= 3) {
+            rn = arm_reg_of(t->text[1]);
+            if (rn < 0)
+                arm_unsupported(item, "first source operand is not a register");
+            op2_index = 2;
+        } else {
+            rn = rd;
+            op2_index = 1;
+        }
+    }
+    if (op2_index + 2 < t->count)
+        arm_unsupported(item, "unexpected extra operand");
+    if (rd == 15 && setflags)
+        arm_unsupported(item, "S-bit with a pc destination restores the CPSR");
+
+    sb_init(&b);
+    guarded = arm_cond_begin(&b, op->cond);
+    if (rn >= 0) {
+        if (rn == 15) {
+            sb_printf(&b, "arm_op1 = (pc + 8); ");
+        } else {
+            sb_printf(&b, "arm_op1 = %s; ", reg_names[rn]);
+            arm_mark(rn);
+        }
+    }
+    arm_emit_operand2(item, &b, t->text[op2_index],
+                      op2_index + 1 < t->count ? t->text[op2_index + 1] : NULL);
+
+    if (streq(base, "and") || streq(base, "tst")) {
+        sb_printf(&b, "arm_tmp = arm_op1 & arm_op2; ");
+    } else if (streq(base, "eor") || streq(base, "teq")) {
+        sb_printf(&b, "arm_tmp = arm_op1 ^ arm_op2; ");
+    } else if (streq(base, "orr")) {
+        sb_printf(&b, "arm_tmp = arm_op1 | arm_op2; ");
+    } else if (streq(base, "bic")) {
+        sb_printf(&b, "arm_tmp = arm_op1 & ~arm_op2; ");
+    } else if (streq(base, "mov")) {
+        sb_printf(&b, "arm_tmp = arm_op2; ");
+    } else if (streq(base, "mvn")) {
+        sb_printf(&b, "arm_tmp = ~arm_op2; ");
+    } else if (streq(base, "add") || streq(base, "cmn") || streq(base, "adc")) {
+        arithmetic = 1;
+        if (streq(base, "adc"))
+            sb_printf(&b, "arm_wide = {1'b0, arm_op1} + {1'b0, arm_op2} + {32'd0, sr_c}; arm_tmp = arm_wide[31:0]; ");
+        else
+            sb_printf(&b, "arm_wide = {1'b0, arm_op1} + {1'b0, arm_op2}; arm_tmp = arm_wide[31:0]; ");
+        if (setflags) {
+            sb_printf(&b, "sr_c <= arm_wide[32]; ");
+            sb_printf(&b, "sr_v <= (arm_op1[31] == arm_op2[31]) && (arm_tmp[31] != arm_op1[31]); ");
+        }
+    } else if (streq(base, "sub") || streq(base, "cmp") || streq(base, "sbc")) {
+        arithmetic = 1;
+        if (streq(base, "sbc"))
+            sb_printf(&b, "arm_wide = {1'b0, arm_op1} - {1'b0, arm_op2} - {32'd0, ~sr_c}; arm_tmp = arm_wide[31:0]; ");
+        else
+            sb_printf(&b, "arm_wide = {1'b0, arm_op1} - {1'b0, arm_op2}; arm_tmp = arm_wide[31:0]; ");
+        if (setflags) {
+            sb_printf(&b, "sr_c <= (arm_wide[32] == 1'b0); ");
+            sb_printf(&b, "sr_v <= (arm_op1[31] != arm_op2[31]) && (arm_tmp[31] != arm_op1[31]); ");
+        }
+    } else if (streq(base, "rsb") || streq(base, "rsc")) {
+        arithmetic = 1;
+        if (streq(base, "rsc"))
+            sb_printf(&b, "arm_wide = {1'b0, arm_op2} - {1'b0, arm_op1} - {32'd0, ~sr_c}; arm_tmp = arm_wide[31:0]; ");
+        else
+            sb_printf(&b, "arm_wide = {1'b0, arm_op2} - {1'b0, arm_op1}; arm_tmp = arm_wide[31:0]; ");
+        if (setflags) {
+            sb_printf(&b, "sr_c <= (arm_wide[32] == 1'b0); ");
+            sb_printf(&b, "sr_v <= (arm_op2[31] != arm_op1[31]) && (arm_tmp[31] != arm_op2[31]); ");
+        }
+    } else {
+        arm_unsupported(item, "data-processing mnemonic not modelled");
+    }
+
+    if (rd == 15) {
+        sb_printf(&b, "pc <= arm_tmp; ");
+        item->flags |= INS_CONTROL;
+    } else if (rd >= 0) {
+        sb_printf(&b, "%s <= arm_tmp; ", reg_names[rd]);
+    }
+    if (setflags) {
+        sb_printf(&b, "sr_n <= arm_tmp[31]; sr_z <= (arm_tmp == 32'd0); ");
+        if (!arithmetic)
+            sb_printf(&b, "sr_c <= arm_shc; ");
+    }
+    arm_cond_end(&b, guarded);
+    item->body = b.s;
+    item->arm_mergeable = (op->cond[0] == '\0') && rd != 15;
+}
+
+/* lsl/lsr/asr/ror/rrx are the canonical objdump spellings of mov-with-shift. */
+static void arm_shift_alias(Instruction *item, const ArmOpcode *op, ArmTokens *t)
+{
+    const char *base = op->base;
+    int setflags = op->has_s;
+    int rd, rm;
+    char shift_text[ARG_CAP];
+    StrBuf b;
+    int guarded;
+
+    if (streq(base, "rrx")) {
+        if (t->count != 2)
+            arm_unsupported(item, "rrx expects Rd, Rm");
+        copy_string(shift_text, ARG_CAP, "rrx");
+    } else {
+        if (t->count != 3)
+            arm_unsupported(item, "shift expects Rd, Rm, #imm|Rs");
+        (void)snprintf(shift_text, sizeof(shift_text), "%s %s", base, t->text[2]);
+    }
+    rd = arm_reg_of(t->text[0]);
+    rm = arm_reg_of(t->text[1]);
+    if (rd < 0 || rd == 15)
+        arm_unsupported(item, "shift destination must be a general register");
+    if (rm < 0)
+        arm_unsupported(item, "shift source must be a register");
+    {
+        ArmShift sh;
+        ArmTokens synth;
+        arm_parse_shift_text(shift_text, &sh);
+        if (sh.given != 1)
+            arm_unsupported(item, "unparsable shift");
+        if (sh.is_reg && sh.reg == 15)
+            arm_unsupported(item, "pc used as a shift amount");
+        memset(&synth, 0, sizeof(synth));
+        sb_init(&b);
+        guarded = arm_cond_begin(&b, op->cond);
+        if (sh.is_reg)
+            arm_mark(sh.reg);
+        if (rm == 15)
+            arm_emit_shifter(&b, "(pc + 8)", &sh);
+        else {
+            arm_mark(rm);
+            arm_emit_shifter(&b, reg_names[rm], &sh);
+        }
+        sb_printf(&b, "arm_tmp = arm_op2; %s <= arm_tmp; ", reg_names[rd]);
+        if (setflags)
+            sb_printf(&b, "sr_n <= arm_tmp[31]; sr_z <= (arm_tmp == 32'd0); sr_c <= arm_shc; ");
+        arm_cond_end(&b, guarded);
+        item->body = b.s;
+        item->arm_mergeable = op->cond[0] == '\0';
+    }
+}
+
+static void arm_mul(Instruction *item, const ArmOpcode *op, ArmTokens *t)
+{
+    int is_mla = streq(op->base, "mla");
+    int rd, rm, rs, rn = -1;
+    StrBuf b;
+    int guarded;
+    if (t->count != (is_mla ? 4 : 3))
+        arm_unsupported(item, is_mla ? "mla expects Rd, Rm, Rs, Rn" : "mul expects Rd, Rm, Rs");
+    rd = arm_reg_of(t->text[0]);
+    rm = arm_reg_of(t->text[1]);
+    rs = arm_reg_of(t->text[2]);
+    if (is_mla)
+        rn = arm_reg_of(t->text[3]);
+    if (rd < 0 || rm < 0 || rs < 0 || (is_mla && rn < 0))
+        arm_unsupported(item, "mul/mla operands must be registers");
+    if (rd == 15 || rm == 15 || rs == 15 || (is_mla && rn == 15))
+        arm_unsupported(item, "pc in a multiply operand");
+    arm_mark(rd); arm_mark(rm); arm_mark(rs);
+    if (is_mla)
+        arm_mark(rn);
+    sb_init(&b);
+    guarded = arm_cond_begin(&b, op->cond);
+    if (is_mla)
+        sb_printf(&b, "arm_tmp = %s * %s + %s; ", reg_names[rm], reg_names[rs], reg_names[rn]);
+    else
+        sb_printf(&b, "arm_tmp = %s * %s; ", reg_names[rm], reg_names[rs]);
+    sb_printf(&b, "%s <= arm_tmp; ", reg_names[rd]);
+    /* ARMv4T defines only N and Z for MUL/MLA with the S bit; C is
+     * unpredictable and V is unchanged. */
+    if (op->has_s)
+        sb_printf(&b, "sr_n <= arm_tmp[31]; sr_z <= (arm_tmp == 32'd0); ");
+    arm_cond_end(&b, guarded);
+    item->body = b.s;
+    item->arm_mergeable = op->cond[0] == '\0';
+}
+
+typedef struct {
+    int present;    /* 0 none, 1 parsed, -1 invalid */
+    int is_imm;
+    long long imm;
+    int reg;
+    int neg;
+    ArmShift sh;
+    int has_shift;
+} ArmOffset;
+
+static void arm_parse_offset(const char *text, const char *shift_text, ArmOffset *o)
+{
+    const char *p;
+    memset(o, 0, sizeof(*o));
+    if (!text || !*text)
+        return;
+    o->present = 1;
+    o->reg = -1;
+    p = text;
+    if (*p == '-') {
+        o->neg = 1;
+        ++p;
+    }
+    if (*p == '#') {
+        long long value;
+        if (!parse_integer(p + 1, &value)) {
+            o->present = -1;
+            return;
+        }
+        o->is_imm = 1;
+        o->imm = value;
+    } else {
+        o->reg = arm_reg_of(p);
+        if (o->reg < 0) {
+            o->present = -1;
+            return;
+        }
+    }
+    if (shift_text && *shift_text) {
+        arm_parse_shift_text(shift_text, &o->sh);
+        if (o->sh.given != 1) {
+            o->present = -1;
+            return;
+        }
+        if (o->sh.is_reg && o->sh.reg == 15) {
+            o->present = -1;
+            return;
+        }
+        o->has_shift = 1;
+    }
+}
+
+/* Emit the statements that compute arm_op2 for a register offset. */
+static void arm_emit_offset_value(Instruction *item, StrBuf *b, const ArmOffset *o)
+{
+    (void)item;
+    if (o->sh.is_reg)
+        arm_mark(o->sh.reg);
+    if (o->reg == 15)
+        arm_unsupported(item, "pc as a register offset");
+    arm_mark(o->reg);
+    arm_emit_shifter(b, reg_names[o->reg], &o->sh);
+}
+
+static void arm_load_store(Instruction *item, const ArmOpcode *op, ArmTokens *t)
+{
+    const char *base = op->base;
+    int is_load = streq(base, "ldr") || streq(base, "ldrb") || streq(base, "ldrh") ||
+                  streq(base, "ldrsb") || streq(base, "ldrsh");
+    int size = 2;
+    const char *load_expr = "rdata_w";
+    int rd;
+    const char *addr_text;
+    const char *open;
+    const char *close;
+    char inside[ARG_CAP];
+    char after[ARG_CAP];
+    ArmTokens parts, ott;
+    ArmOffset off;
+    int post = 0;
+    int pre_wb = 0;
+    int base_reg;
+    StrBuf b;
+    int guarded;
+    char delta[ARG_CAP];
+
+    if (streq(base, "ldrb") || streq(base, "strb")) {
+        size = 0;
+        load_expr = streq(base, "ldrb") ? "{24'b0, rdata_b}" : NULL;
+    } else if (streq(base, "ldrh") || streq(base, "strh")) {
+        size = 1;
+        load_expr = streq(base, "ldrh") ? "{16'b0, rdata_h}" : NULL;
+    } else if (streq(base, "ldrsb")) {
+        size = 0;
+        load_expr = "{{24{rdata_b[7]}}, rdata_b}";
+    } else if (streq(base, "ldrsh")) {
+        size = 1;
+        load_expr = "{{16{rdata_h[15]}}, rdata_h}";
+    }
+    if (t->count < 2)
+        arm_unsupported(item, "missing address operand");
+    rd = arm_reg_of(t->text[0]);
+    if (rd < 0)
+        arm_unsupported(item, "load/store register is not a register");
+    if (!is_load && rd == 15)
+        arm_unsupported(item, "storing pc is not supported");
+    addr_text = t->text[1];
+    if (addr_text[0] != '[')
+        arm_unsupported(item, "missing [Rn, ...] address");
+    open = addr_text + 1;
+    close = strchr(open, ']');
+    if (!close)
+        arm_unsupported(item, "unterminated address bracket");
+    arm_span_copy(inside, sizeof(inside), open, close);
+    arm_span_copy(after, sizeof(after), close + 1, close + 1 + strlen(close + 1));
+    trim(after);
+    if (streq(after, "!")) {
+        pre_wb = 1;
+        after[0] = '\0';
+    }
+    if (after[0])
+        arm_unsupported(item, "unexpected text after the address bracket");
+    if (t->count > 2) {
+        if (pre_wb)
+            arm_unsupported(item, "post-indexed address cannot also be pre-writeback");
+        post = 1;
+        if (t->count > 4)
+            arm_unsupported(item, "too many post-index operands");
+    }
+
+    arm_split_commas(inside, &parts);
+    if (parts.count < 1)
+        arm_unsupported(item, "address bracket has no base register");
+    base_reg = arm_reg_of(parts.text[0]);
+    if (base_reg < 0)
+        arm_unsupported(item, "address base is not a register");
+    if (!post) {
+        if (parts.count > 3)
+            arm_unsupported(item, "too many address parts");
+        arm_parse_offset(parts.count > 1 ? parts.text[1] : NULL,
+                         parts.count > 2 ? parts.text[2] : NULL, &off);
+    } else {
+        memset(&ott, 0, sizeof(ott));
+        ott.count = t->count - 2;
+        if (ott.count >= 2 && t->count > 3)
+            ott.count = 2;
+        if (t->count >= 3)
+            copy_string(ott.text[0], ARG_CAP, t->text[2]);
+        if (t->count >= 4)
+            copy_string(ott.text[1], ARG_CAP, t->text[3]);
+        arm_parse_offset(ott.count >= 1 ? ott.text[0] : NULL,
+                         ott.count >= 2 ? ott.text[1] : NULL, &off);
+    }
+    if (off.present < 0)
+        arm_unsupported(item, "unsupported addressing form");
+    if (pre_wb && !off.present)
+        arm_unsupported(item, "writeback without an offset");
+
+    /* PC-relative word/half/byte literal load: the literal pool lives in the
+     * instruction stream and is never part of the data RAM, so resolve it. */
+    if (base_reg == 15) {
+        uint32_t literal;
+        uint32_t address;
+        long long delta_imm;
+        if (post || pre_wb || !off.present || !off.is_imm || off.neg)
+            arm_unsupported(item, "pc-relative address is not a literal load");
+        delta_imm = off.imm;
+        address = item->pc + 8 + (uint32_t)delta_imm;
+        if (!is_load || size != 2)
+            arm_unsupported(item, "only word loads may read the literal pool");
+        if (!arm_literal_lookup(address, &literal))
+            arm_unsupported(item, "pc-relative load outside the literal pool");
+        sb_init(&b);
+        guarded = arm_cond_begin(&b, op->cond);
+        sb_printf(&b, "%s <= 32'h%08X; ", reg_names[rd], literal);
+        arm_cond_end(&b, guarded);
+        item->body = b.s;
+        item->arm_mergeable = op->cond[0] == '\0';
+        arm_mark(rd);
+        return;
+    }
+
+    arm_mark(base_reg);
+    arm_mark(rd);
+    sb_init(&b);
+    guarded = arm_cond_begin(&b, op->cond);
+    sb_printf(&b, "if(!valid) begin ");
+    if (!off.present) {
+        sb_printf(&b, "arm_ea = %s; ", reg_names[base_reg]);
+    } else if (off.is_imm) {
+        long long d = off.neg ? -off.imm : off.imm;
+        if (!post)
+            sb_printf(&b, "arm_ea = %s %s %lld; ", reg_names[base_reg],
+                      d < 0 ? "-" : "+", d < 0 ? -d : d);
+        else {
+            sb_printf(&b, "arm_ea = %s; ", reg_names[base_reg]);
+            sb_printf(&b, "arm_wb = %s %s %lld; ", reg_names[base_reg],
+                      d < 0 ? "-" : "+", d < 0 ? -d : d);
+        }
+    } else {
+        arm_emit_offset_value(item, &b, &off);
+        if (!post)
+            sb_printf(&b, "arm_ea = %s %s arm_op2; ", reg_names[base_reg],
+                      off.neg ? "-" : "+");
+        else {
+            sb_printf(&b, "arm_ea = %s; ", reg_names[base_reg]);
+            sb_printf(&b, "arm_wb = %s %s arm_op2; ", reg_names[base_reg],
+                      off.neg ? "-" : "+");
+        }
+    }
+    sb_printf(&b, "addr = arm_ea; valid <= 1; write <= %d; size <= %d; ", !is_load, size);
+    if (!is_load)
+        sb_printf(&b, "wdata <= %s; ", reg_names[rd]);
+    sb_printf(&b, "pc <= pc; end ");
+    sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
+    sb_printf(&b, "else if(valid && ready) begin valid <= 0; ");
+    if (is_load) {
+        if (rd == 15) {
+            sb_printf(&b, "pc <= %s; ", load_expr);
+            item->flags |= INS_CONTROL;
+        } else {
+            sb_printf(&b, "%s <= %s; ", reg_names[rd], load_expr);
+        }
+    }
+    if (pre_wb)
+        sb_printf(&b, "%s <= arm_ea; ", reg_names[base_reg]);
+    else if (post)
+        sb_printf(&b, "%s <= arm_wb; ", reg_names[base_reg]);
+    sb_printf(&b, "end");
+    arm_cond_end(&b, guarded);
+    item->body = b.s;
+    item->flags |= INS_MEMORY;
+    item->arm_mergeable = 0;
+    (void)delta;
+}
+
+static void arm_add_substep_body(Instruction *item, int write, int size,
+                                 const char *body)
+{
+    MspSubstep *sub;
+    if (item->substep_count >= MSP_MAX_SUBSTEPS)
+        arm_unsupported(item, "more than fifteen register transfers");
+    sub = &item->substep[item->substep_count++];
+    memset(sub, 0, sizeof(*sub));
+    sub->write = write;
+    sub->size = size;
+    copy_string(sub->custom, sizeof(sub->custom), body);
+}
+
+static int arm_multi_mode(const char *base, int *mode)
+{
+    /* 0 IA, 1 IB, 2 DA, 3 DB */
+    if (streq(base, "ldm") || streq(base, "ldmia") || streq(base, "stm") ||
+        streq(base, "stmia")) { *mode = 0; return 1; }
+    if (streq(base, "ldmib") || streq(base, "stmib")) { *mode = 1; return 1; }
+    if (streq(base, "ldmda") || streq(base, "stmda")) { *mode = 2; return 1; }
+    if (streq(base, "ldmdb") || streq(base, "stmdb")) { *mode = 3; return 1; }
+    return 0;
+}
+
+static void arm_multi(Instruction *item, const ArmOpcode *op, ArmTokens *t)
+{
+    const char *base = op->base;
+    int is_load = base[0] == 'l' || streq(base, "pop");
+    int is_pushpop = streq(base, "push") || streq(base, "pop");
+    int mode = 0;
+    int writeback = 0;
+    int base_reg = 13;
+    int regs[16];
+    int n = 0;
+    int i, j;
+    ArmTokens list;
+    const char *list_text;
+    const char *base_text = NULL;
+    int start_delta, wb_delta;
+    const char *base_name;
+    StrBuf b;
+    int guarded;
+    int pc_dest = 0;
+
+    if (is_pushpop) {
+        /* push {..} == stmdb sp!, {..}; pop {..} == ldmia sp!, {..} */
+        if (streq(base, "push"))
+            mode = 3;
+        else
+            mode = 0;
+        writeback = 1;
+        base_reg = 13;
+        if (t->count != 1)
+            arm_unsupported(item, "push/pop expects one register list");
+        list_text = t->text[0];
+    } else {
+        if (!arm_multi_mode(base, &mode))
+            arm_unsupported(item, "unknown multiple-transfer mnemonic");
+        if (t->count != 2)
+            arm_unsupported(item, "expected Rn[!], {reglist}");
+        base_text = t->text[0];
+        if (base_text[0] && base_text[strlen(base_text) - 1] == '!') {
+            char tmp[ARG_CAP];
+            arm_span_copy(tmp, sizeof(tmp), base_text, base_text + strlen(base_text) - 1);
+            base_reg = arm_reg_of(tmp);
+            writeback = 1;
+        } else {
+            base_reg = arm_reg_of(base_text);
+        }
+        if (base_reg < 0)
+            arm_unsupported(item, "base is not a register");
+        if (base_reg == 15)
+            arm_unsupported(item, "pc as a multiple-transfer base");
+        list_text = t->text[1];
+    }
+    if (list_text[0] != '{' || list_text[strlen(list_text) - 1] != '}')
+        arm_unsupported(item, "expected a {reglist}");
+    {
+        char inner[ARG_CAP];
+        arm_span_copy(inner, sizeof(inner), list_text + 1, list_text + strlen(list_text) - 1);
+        arm_split_commas(inner, &list);
+    }
+    for (i = 0; i < list.count; ++i) {
+        int reg = arm_reg_of(list.text[i]);
+        if (reg < 0)
+            arm_unsupported(item, "register list has an unknown register");
+        if (n >= 16)
+            arm_unsupported(item, "register list too long");
+        regs[n++] = reg;
+    }
+    if (n == 0)
+        arm_unsupported(item, "empty register list");
+    /* Sort ascending: address order follows register number. */
+    for (i = 1; i < n; ++i)
+        for (j = i; j > 0 && regs[j - 1] > regs[j]; --j) {
+            int tmp = regs[j];
+            regs[j] = regs[j - 1];
+            regs[j - 1] = tmp;
+        }
+    for (i = 0; i < n; ++i) {
+        if (regs[i] == base_reg)
+            arm_unsupported(item, "base register in the transfer list");
+        if (regs[i] == 15 && !is_load)
+            arm_unsupported(item, "storing pc is not supported");
+    }
+    base_name = reg_names[base_reg];
+    arm_mark(base_reg);
+    for (i = 0; i < n; ++i)
+        if (regs[i] != 15)
+            arm_mark(regs[i]);
+
+    start_delta = (mode == 0) ? 0 : (mode == 1) ? 4 : (mode == 2) ? (4 - 4 * n) : (-4 * n);
+    wb_delta = (mode == 0 || mode == 1) ? 4 * n : -4 * n;
+
+    sb_init(&b);
+    guarded = arm_cond_begin(&b, op->cond);
+    sb_printf(&b, "if(!valid) begin arm_ea = %s %s %d; arm_wb = %s %s %d; addr = arm_ea; valid <= 1; write <= %d; size <= 2; ",
+              base_name, start_delta < 0 ? "-" : "+",
+              start_delta < 0 ? -start_delta : start_delta,
+              base_name, wb_delta < 0 ? "-" : "+",
+              wb_delta < 0 ? -wb_delta : wb_delta, !is_load);
+    if (!is_load)
+        sb_printf(&b, "wdata <= %s; ", reg_names[regs[0]]);
+    sb_printf(&b, "pc <= pc; end ");
+    sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
+    sb_printf(&b, "else if(valid && ready) begin valid <= 0; ");
+    if (is_load) {
+        if (regs[0] == 15)
+            sb_printf(&b, "pc <= rdata_w; ");
+        else
+            sb_printf(&b, "%s <= rdata_w; ", reg_names[regs[0]]);
+    }
+    if (n == 1) {
+        if (writeback)
+            sb_printf(&b, "%s <= arm_wb; ", base_name);
+        if (is_load && regs[0] == 15)
+            item->flags |= INS_CONTROL;
+        else
+            sb_printf(&b, "pc <= 'h%X; ", item->next_pc);
+        sb_printf(&b, "end");
+    } else {
+        sb_printf(&b, "msp_step <= 4'd1; pc <= pc; end");
+    }
+    if (guarded && n > 1) {
+        /* The head state holds pc while its microsteps run, so a conditional
+         * instruction that fails its predicate must still fall through. */
+        sb_printf(&b, " else pc <= 'h%X;", item->next_pc);
+    } else {
+        arm_cond_end(&b, guarded);
+    }
+    item->body = b.s;
+    item->flags |= INS_MEMORY;
+    item->arm_mergeable = 0;
+    pc_dest = is_load && regs[n - 1] == 15;
+    if (pc_dest)
+        item->flags |= INS_CONTROL;
+
+    for (i = 1; i < n; ++i) {
+        StrBuf s;
+        sb_init(&s);
+        sb_printf(&s, "if(!valid) begin addr = arm_ea + %d; valid <= 1; write <= %d; size <= 2; ",
+                  4 * i, !is_load);
+        if (!is_load)
+            sb_printf(&s, "wdata <= %s; ", reg_names[regs[i]]);
+        sb_printf(&s, "pc <= pc; end ");
+        sb_printf(&s, "else if(valid && !ready) begin pc <= pc; end ");
+        sb_printf(&s, "else if(valid && ready) begin valid <= 0; ");
+        if (is_load) {
+            if (regs[i] == 15)
+                sb_printf(&s, "pc <= rdata_w; ");
+            else
+                sb_printf(&s, "%s <= rdata_w; ", reg_names[regs[i]]);
+        }
+        if (i == n - 1) {
+            if (writeback)
+                sb_printf(&s, "%s <= arm_wb; ", base_name);
+            sb_printf(&s, "msp_step <= 4'd0; ");
+            if (!(is_load && regs[i] == 15))
+                sb_printf(&s, "pc <= 'h%X; ", item->next_pc);
+        } else {
+            sb_printf(&s, "msp_step <= 4'd%d; pc <= pc; ", i + 1);
+        }
+        sb_printf(&s, "end");
+        arm_add_substep_body(item, !is_load, 2, s.s);
+        free(s.s);
+    }
+}
+
+static void arm_branch(Instruction *item, const ArmOpcode *op, ArmTokens *t)
+{
+    const char *base = op->base;
+    char token[ARG_CAP];
+    StrBuf b;
+    int guarded;
+
+    sb_init(&b);
+    guarded = arm_cond_begin(&b, op->cond);
+    if (streq(base, "b") || streq(base, "bl")) {
+        char *sp;
+        if (t->count < 1)
+            arm_unsupported(item, "branch without target");
+        arm_span_copy(token, sizeof(token), t->text[0], t->text[0] + strlen(t->text[0]));
+        sp = strpbrk(token, " \t");
+        if (sp)
+            *sp = '\0';
+        set_target(item, token);
+        item->flags |= INS_CONTROL;
+        if (streq(base, "bl")) {
+            sb_printf(&b, "pc <= 'h%X; lr <= pc + 4; ", item->target);
+        } else {
+            sb_printf(&b, "pc <= 'h%X; ", item->target);
+        }
+    } else if (streq(base, "bx")) {
+        int reg;
+        if (t->count != 1)
+            arm_unsupported(item, "bx expects one register");
+        reg = arm_reg_of(t->text[0]);
+        if (reg < 0)
+            arm_unsupported(item, "bx target is not a register");
+        if (reg == 15)
+            arm_unsupported(item, "bx pc is not meaningful in ARM state");
+        arm_mark(reg);
+        sb_printf(&b, "pc <= %s; ", reg_names[reg]);
+        item->flags |= INS_CONTROL;
+    } else {
+        arm_unsupported(item, "branch mnemonic not modelled");
+    }
+    arm_cond_end(&b, guarded);
+    item->body = b.s;
+    item->arm_mergeable = 0;
+}
+
+static void translate_arm(Instruction *item)
+{
+    ArmOpcode op;
+    ArmTokens t;
+    if (streq(item->op, "nop")) {
+        item->body = xstrdup("");
+        item->arm_mergeable = 1;
+        return;
+    }
+    if (!arm_decode_opcode(item->op, &op))
+        arm_unsupported(item, "mnemonic not modelled by the ARMv4T backend");
+    arm_split_commas(item->raw, &t);
+    if (t.count < 1 && !streq(op.base, "nop"))
+        arm_unsupported(item, "missing operands");
+    if (streq(op.base, "b") || streq(op.base, "bl") || streq(op.base, "bx"))
+        arm_branch(item, &op, &t);
+    else if (streq(op.base, "mul") || streq(op.base, "mla"))
+        arm_mul(item, &op, &t);
+    else if (streq(op.base, "lsl") || streq(op.base, "lsr") || streq(op.base, "asr") ||
+             streq(op.base, "ror") || streq(op.base, "rrx"))
+        arm_shift_alias(item, &op, &t);
+    else if (op.base[0] == 'l' && !streq(op.base, "lsl") && !streq(op.base, "lsr") &&
+             (streq(op.base, "ldm") || streq(op.base, "ldmia") ||
+              streq(op.base, "ldmib") || streq(op.base, "ldmda") ||
+              streq(op.base, "ldmdb")))
+        arm_multi(item, &op, &t);
+    else if (streq(op.base, "push") || streq(op.base, "pop") ||
+             streq(op.base, "stm") || streq(op.base, "stmia") ||
+             streq(op.base, "stmib") || streq(op.base, "stmda") ||
+             streq(op.base, "stmdb"))
+        arm_multi(item, &op, &t);
+    else if (streq(op.base, "ldr") || streq(op.base, "str") ||
+             streq(op.base, "ldrb") || streq(op.base, "strb") ||
+             streq(op.base, "ldrh") || streq(op.base, "strh") ||
+             streq(op.base, "ldrsb") || streq(op.base, "ldrsh"))
+        arm_load_store(item, &op, &t);
+    else
+        arm_dp(item, &op, &t);
+    if (t.count >= 1)
+        copy_string(item->arg[0], ARG_CAP, item->raw);
+    item->argc = t.count >= 1 && item->raw[0] ? 1 : 0;
+}
+
+static void arm_parse_line(Instruction *item, char *rest)
+{
+    char *at = strchr(rest, '@');
+    if (at)
+        *at = '\0';
+    rest = trim(rest);
+    copy_string(item->raw, sizeof(item->raw), rest);
+}
+
 static void translate_instruction(Instruction *item)
 {
     if (target_is_msp430()) {
         translate_msp430(item);
+        return;
+    }
+    if (target_is_arm()) {
+        translate_arm(item);
         return;
     }
     static const char *const moves[] = {"mv", "li", "move", NULL};
@@ -2066,7 +3182,25 @@ static void read_assembly(const Config *cfg)
         if (streq(item->op, "ruipc"))
             copy_string(item->op, OP_CAP, "auipc");
         rest = trim(p);
-        if (target_is_msp430()) {
+        if (target_is_arm() && streq(item->op, ".word")) {
+            /* Literal pool entry: the instruction stream holds the constant,
+             * and a later ldr [pc, #n] resolves against this table. */
+            long long value;
+            if (!parse_integer(trim(rest), &value)) {
+                fprintf(stderr, "c2hdl: unparsable ARM literal at %08X: %s\n",
+                        address, rest);
+                exit(1);
+            }
+            arm_add_literal(address, (uint32_t)value);
+            item->op[0] = '\0';
+            item->length = 4;
+            continue;
+        }
+        if (target_is_arm()) {
+            arm_parse_line(item, rest);
+            item->length = 4;
+            item->next_pc = item->pc + 4;
+        } else if (target_is_msp430()) {
             if (pending_comment)
                 copy_string(item->comment, ARG_CAP, pending_comment);
             parse_msp430_operands(item, rest);
@@ -2083,13 +3217,14 @@ static void read_assembly(const Config *cfg)
     (void)fclose(file);
     if (!ins_count)
         die("no objdump instructions found");
-    /* MSP430 lowering waits for the parse pass: a call needs the length of the
-     * following instruction to push the correct fallthrough address. */
-    if (target_is_msp430()) {
+    /* MSP430/ARM lowering waits for the parse pass: a call needs the length of
+     * the following instruction to push the correct fallthrough address, and
+     * multi-transfer ARM instructions expand into substeps here. */
+    if (target_is_msp430() || target_is_arm()) {
         size_t i;
         for (i = 0; i < ins_count; ++i) {
-            if (ins[i].is_second_step)
-                continue;
+            if (ins[i].is_second_step || ins[i].op[0] == '\0')
+                continue; /* literal pool entry: data, not an instruction */
             translate_instruction(&ins[i]);
             if (ins[i].substep_count) {
                 /* Each extra microstep becomes its own instruction entry right
@@ -2119,6 +3254,24 @@ static void read_assembly(const Config *cfg)
                     copy_string(step->mem_of, ARG_CAP, sub->of);
                     copy_string(step->mem_base, ARG_CAP, sub->base);
                     copy_string(step->mem_rd, ARG_CAP, "msp_tmp");
+                    if (sub->custom[0]) {
+                        /* ARM builds the complete handshake itself. */
+                        step->body = xstrdup(sub->custom);
+                        step->mem_load = !sub->write;
+                        step->mem_write = sub->write;
+                        step->mem_size = sub->size;
+                        if (ins_count == ins_cap) {
+                            ins_cap = ins_cap ? ins_cap * 2 : 128;
+                            ins = xrealloc(ins, ins_cap * sizeof(*ins));
+                        }
+                        memmove(&ins[i + 2 + k], &ins[i + 1 + k],
+                                (ins_count - (i + 1 + k)) * sizeof(*ins));
+                        ins[i + 1 + k] = substep;
+                        ++ins_count;
+                        mark_register("msp_ld");
+                        mark_register("msp_tmp");
+                        continue;
+                    }
                     sb_init(&sb2);
                     /* Hold pc in the waiting branches; only the last microstep
                      * advances the architectural PC, and it clears the step
@@ -2609,8 +3762,42 @@ static void emit_declared_registers(FILE *out)
     if (target_has_flags())
         fprintf(out, "reg sr_n, sr_z, sr_c, sr_v;\n");
     /* Selects which microstep of a paired architectural PC is active. */
-    if (target_is_msp430())
-        fprintf(out, "reg [1:0] msp_step;\n");
+    if (target_is_msp430() || target_is_arm())
+        fprintf(out, "reg [3:0] msp_step;\n");
+    if (target_is_arm()) {
+        fprintf(out, "reg [31:0] arm_tmp, arm_op2, arm_op1, arm_ea, arm_wb;\n");
+        fprintf(out, "reg [32:0] arm_wide;\n");
+        fprintf(out, "reg arm_shc;\n");
+        fprintf(out, "function [32:0] arm_shift_fn;\n");
+        fprintf(out, "  input [31:0] value;\n  input [2:0] kind;\n");
+        fprintf(out, "  input [7:0] amt;\n  input carry_in;\n");
+        fprintf(out, "  reg [31:0] r;\n  reg c;\n  integer n;\n  begin\n");
+        fprintf(out, "    r = value; c = carry_in; n = 0;\n");
+        fprintf(out, "    if (kind == 3'd0) begin\n");
+        fprintf(out, "      if (amt == 0) begin r = value; c = carry_in; end\n");
+        fprintf(out, "      else if (amt < 32) begin r = value << amt; c = (value >> (32 - amt)) & 1; end\n");
+        fprintf(out, "      else if (amt == 32) begin r = 0; c = value[0]; end\n");
+        fprintf(out, "      else begin r = 0; c = 0; end\n");
+        fprintf(out, "    end else if (kind == 3'd1) begin\n");
+        fprintf(out, "      if (amt == 0) begin r = value; c = carry_in; end\n");
+        fprintf(out, "      else if (amt < 32) begin r = value >> amt; c = (value >> (amt - 1)) & 1; end\n");
+        fprintf(out, "      else if (amt == 32) begin r = 0; c = value[31]; end\n");
+        fprintf(out, "      else begin r = 0; c = 0; end\n");
+        fprintf(out, "    end else if (kind == 3'd2) begin\n");
+        fprintf(out, "      if (amt == 0) begin r = value; c = carry_in; end\n");
+        fprintf(out, "      else if (amt < 32) begin r = $signed(value) >>> amt; c = (value >> (amt - 1)) & 1; end\n");
+        fprintf(out, "      else begin r = {32{value[31]}}; c = value[31]; end\n");
+        fprintf(out, "    end else if (kind == 3'd3) begin\n");
+        fprintf(out, "      if (amt == 0) begin r = value; c = carry_in; end\n");
+        fprintf(out, "      else begin n = amt & 31;\n");
+        fprintf(out, "        if (n == 0) begin r = value; c = value[31]; end\n");
+        fprintf(out, "        else begin r = (value >> n) | (value << (32 - n)); c = value[n-1]; end\n");
+        fprintf(out, "      end\n");
+        fprintf(out, "    end else begin\n");
+        fprintf(out, "      r = {carry_in, value[31:1]}; c = value[0];\n");
+        fprintf(out, "    end\n");
+        fprintf(out, "    arm_shift_fn = {c, r};\n  end\nendfunction\n");
+    }
 }
 
 static void emit_axi_port_list(FILE *out)
@@ -2739,8 +3926,8 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
     fprintf(out, "    zero <= %d'd0;\n", msb + 1);
     if (target_has_flags())
         fprintf(out, "    sr_n <= 1'b0; sr_z <= 1'b0; sr_c <= 1'b0; sr_v <= 1'b0;\n");
-    if (target_is_msp430())
-        fprintf(out, "    msp_step <= 2'd0;\n");
+    if (target_is_msp430() || target_is_arm())
+        fprintf(out, "    msp_step <= 4'd0;\n");
     fprintf(out, "    %s <= 1;\n", cfg->idle);
     fprintf(out, "    valid <= 0;\n    write <= 0;\n    size <= 0;\n    addr = 0;\n");
     if (use_optimized(cfg))
@@ -2756,8 +3943,8 @@ static void emit_header(FILE *out, const Config *cfg, int pc_bits)
         fprintf(out, "      %s <= (%s0 > 'h%X) ? 'h%X + %d : %s0;\n",
                 cfg->pc, cfg->pc, max_pc, max_pc, sentinel_step(), cfg->pc);
     emit_initial_registers(out);
-    if (target_is_msp430())
-        fprintf(out, "      msp_step <= 2'd0;\n");
+    if (target_is_msp430() || target_is_arm())
+        fprintf(out, "      msp_step <= 4'd0;\n");
     fprintf(out, "      %s <= 0;\n    end\n", cfg->idle);
     fprintf(out, "    else if(!%s) begin\n", cfg->idle);
     if (use_optimized(cfg))
@@ -2878,6 +4065,15 @@ static void emit_msp_optimized_group(FILE *out, const Config *cfg,
         (ins[first].flags & (INS_MEMORY | INS_CONTROL))) {
         emit_baseline_group(out, cfg, first, last);
         return;
+    }
+    if (target_is_arm()) {
+        /* Only instructions that translate to an unconditional straight-line
+         * register assignment may share one blocking chain. */
+        for (i = first; i < last; ++i)
+            if (!ins[i].arm_mergeable) {
+                emit_baseline_group(out, cfg, first, last);
+                return;
+            }
     }
     emit_debug(out, cfg, &ins[first]);
     fprintf(out, "'h%08X : begin ", ins[first].pc);
@@ -4263,7 +5459,7 @@ int main(int argc, char **argv)
         if (cfg.tb && !usable_c_variable_count())
             fprintf(stderr, "c2hdl: warning: no register-resident C variables found in debug info\n");
     }
-    msp_optimize = target_is_msp430() && cfg.optimize;
+    msp_optimize = (target_is_msp430() || target_is_arm()) && cfg.optimize;
     scheduled_groups = 0;
     if (cfg.optimize) {
         size_t first = 0;
