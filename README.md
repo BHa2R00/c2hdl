@@ -11,13 +11,15 @@ Usage: ./c2hdl.sh [options] -c <file.c> -u <symbol>
 
 Options:
   -h, --help       Show this help message
-  -arch <arch>     RISC-V architecture (default: rv32e)
-  -mabi <abi>      RISC-V ABI (default: ilp32e)
-  -cc <compiler>   Compiler path (default: riscv32-linux-gnu-gcc)
+  -arch <arch>     rv32e (default), msp430 or arm
+  -mabi <abi>      RISC-V ABI (default: ilp32e); rejected for msp430/arm
+  -cc <compiler>   Compiler path (default: from -arch)
   -o <file.o>      Output object file name
   -c <file.c>      Source file to compile (can be used multiple times)
   -u <symbol>      Keep symbol/entry point (can be used multiple times)
   -objdump <cmd>   Path to objdump utility
+  -objcopy <cmd>   Path to objcopy utility
+  -ld <file.ld>    Linker script for -T (default: mem.ld per -arch)
 
 Example:
   ./c2hdl.sh -c example/fibonacci.c -o example/fibonacci.o -u fibonacci
@@ -205,6 +207,72 @@ are unchanged. `--opt1` normally has the same cycle count as `--opt`, because th
 superstate schedule is unchanged; its additional benefit is fewer intermediate
 register writes and redundant dataflow, not a second reduction of the same
 states. Use `--opt1 --axi` to combine it with the AXI4-Lite adapter.
+
+### Architecture support matrix
+
+`c2hdl.c` converts the disassembly of several targets. The converter decodes
+the textual disassembly, never the instruction encoding, so variable-length
+targets are supported without an instruction decoder. Targets marked "flat"
+keep the architectural program counter as the state register instead of the
+dense `mealy_state` numbering.
+
+| `-t` / `-arch` | State | Data | Endianness | Memory | `--opt` | `--opt1` | `--axi` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `rv32e`, `rv32em`, `rv32i`, `rv32im`, `rv64i` | dense `mealy_state` | 32/64-bit | little | `lw/lh/lb` + signed/unsigned | yes | yes | yes |
+| `msp430` | flat `pc`, one microstep per state | 16-bit | little | `.w`/`.b` at byte addresses | pure runs merged | rejected | rejected |
+| `arm` (`armv4t-a32`) | flat `pc`, one microstep per state | 32-bit | little | word/halfword/byte, signed loads | pure runs merged | rejected | rejected |
+
+**ARM** is the ARMv4T A32 state only: fixed 32-bit instructions, AAPCS, soft
+float, `-march=armv4t -marm`. Supported instruction forms are `and/eor/sub/rsb/
+add/adc/sbc/rsc/tst/teq/cmp/cmn/orr/mov/bic/mvn` with immediate operands and
+`lsl/lsr/asr/ror/rrx` shifted operands, `mul`/`mla`, single-register
+`ldr/str/ldrb/strb/ldrh/strh/ldrsb/ldrsh` with pre/post-index and writeback,
+multi-register `ldm/stm` plus `push/pop` (each register transfer is its own
+memory microstep), `b`/`bl`/`bx`, and the conditional and `s` forms of all of
+them. Every condition suffix is evaluated against the NZCV bits, `cmp/cmn/tst/
+teq` only update flags, `r15` reads observe `pc + 8`, and `ldr rN, [pc, #imm]`
+is resolved against the `.word` literal pool in the instruction stream. Thumb,
+Thumb-2, VFP/NEON, ARMv5+ instructions and anything not modelled are rejected
+with the offending assembly line and PC — never turned into a NOP.
+
+**MSP430** is the baseline CPU: 16-bit data and addresses, little-endian,
+`-mcpu=msp430 -mhwmult=none`. Supported are `mov/add/addc/sub/subc/cmp/and/bis/
+bic/bit/xor`, `inc/dec/incd/decd`, `rla/rra/rlc/rrc`, `inv/sxt/clr`, the
+register-set/clear status pseudo-ops, `jmp/jz/jnz/jn/jge/jl/jc/jnc`, `call`,
+`ret`, `push/pop` and `nop`, over register, immediate, indexed, absolute,
+symbolic, indirect and `@Rn+` addressing. Instructions that need two memory
+transactions (memory-to-memory `mov`, a memory destination ALU form, a
+two-memory ALU) are expanded into a read microstep and a store microstep that
+share the architectural PC and are selected by an internal step counter, so no
+state owns more than one memory transaction. `--opt` merges straight-line runs
+of pure register instructions into one blocking dataflow chain. `--no-opt` and
+`--opt` differ only in that merge.
+
+Multi-word multiplication and division on MSP430 call helper routines, so
+`libgcc` must supply them: the local toolchain checks
+`msp430-elf-gcc -mcpu=msp430 -mhwmult=none -print-libgcc-file-name` and the
+sibling `libmul_none.a`, which `test-arch.sh` links explicitly.
+
+#### Multi-target regression (`test-arch.sh`)
+
+<pre>
+bash test-arch.sh rv32
+MSP430_PREFIX=msp430-elf bash test-arch.sh msp430
+ARM_PREFIX=arm-none-eabi bash test-arch.sh arm
+bash test-arch.sh all
+</pre>
+
+For every target and test program the script rebuilds the ELF from C with the
+target's own options and linker script, disassembles it, converts the same
+`.s` with `--no-opt` and `--opt`, and simulates all four combinations (fixed and
+random `ready` backpressure, via `-DRANDOM_READY`). It fails on any unmapped
+instruction warning, mismatch between `--no-opt` and `--opt` final RAM, change
+caused by random backpressure, or timeout, and prints the instruction and
+superstate counts plus both cycle counts. The directed MSP430 and ARM tests
+(`example/msp430_directed.c`, `example/arm_directed.c`) additionally compare a
+volatile result array against the same source compiled for the host
+(`tests/golden_msp_out.c`, `tests/golden_arm_out.c`), so the 16-bit MSP430 and
+32-bit ARM semantics are checked against an independent architectural reference.
 
 ### C-only quicksort semantic regression
 

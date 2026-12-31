@@ -146,6 +146,7 @@ typedef struct {
     const char *output;
     const char *tb;
     const char *debug_info;
+    const char *init_mem;
     const char *top;
     const char *cpu;
     const char *clk;
@@ -454,7 +455,7 @@ static const TargetSpec spec_msp430 = {
 static const TargetSpec spec_arm = {
     TARGET_ARM, "arm", "ARMv4T A32", 32, 31, ARM_REG_COUNT,
     arm_reg_names, arm_reg_aliases, NULL,
-    -1, 14, 13, 0, 14, 4, 4, 0
+    -1, 14, 13, -1, 14, 4, 4, 0
 };
 
 static int select_target(const char *name)
@@ -1886,7 +1887,9 @@ static int arm_decode_opcode(const char *mnem, ArmOpcode *out)
         if (len < OP_CAP) {
             memcpy(trial, mnem, len - 1);
             trial[len - 1] = '\0';
-            if (arm_is_base(trial)) {
+            /* BL has no S variant in ARMv4T, so "bls" is B with the LS
+             * condition, not a flag-setting BL. */
+            if (arm_is_base(trial) && !streq(trial, "bl")) {
                 copy_string(out->base, OP_CAP, trial);
                 out->has_s = 1;
                 return 1;
@@ -2817,7 +2820,11 @@ static void arm_branch(Instruction *item, const ArmOpcode *op, ArmTokens *t)
         set_target(item, token);
         item->flags |= INS_CONTROL;
         if (streq(base, "bl")) {
-            sb_printf(&b, "pc <= 'h%X; lr <= pc + 4; ", item->target);
+            /* The link register is r14 (objdump's "lr"); the alias must be
+             * resolved so the generated module uses its architectural name. */
+            arm_mark(14);
+            sb_printf(&b, "pc <= 'h%X; %s <= pc + 4; ", item->target,
+                      reg_names[14]);
         } else {
             sb_printf(&b, "pc <= 'h%X; ", item->target);
         }
@@ -3176,13 +3183,9 @@ static void read_assembly(const Config *cfg)
             ins[ins_count - 1].length = address - ins[ins_count - 1].pc;
             ins[ins_count - 1].next_pc = address;
         }
-        item = add_instruction(address);
-        memcpy(item->op, token, token_len);
-        item->op[token_len] = '\0';
-        if (streq(item->op, "ruipc"))
-            copy_string(item->op, OP_CAP, "auipc");
         rest = trim(p);
-        if (target_is_arm() && streq(item->op, ".word")) {
+        if (target_is_arm() && token_len == 5 &&
+            memcmp(token, ".word", 5) == 0) {
             /* Literal pool entry: the instruction stream holds the constant,
              * and a later ldr [pc, #n] resolves against this table. */
             long long value;
@@ -3192,10 +3195,13 @@ static void read_assembly(const Config *cfg)
                 exit(1);
             }
             arm_add_literal(address, (uint32_t)value);
-            item->op[0] = '\0';
-            item->length = 4;
             continue;
         }
+        item = add_instruction(address);
+        memcpy(item->op, token, token_len);
+        item->op[token_len] = '\0';
+        if (streq(item->op, "ruipc"))
+            copy_string(item->op, OP_CAP, "auipc");
         if (target_is_arm()) {
             arm_parse_line(item, rest);
             item->length = 4;
@@ -5205,10 +5211,14 @@ static void emit_testbench(const Config *cfg, int pc_bits)
         fprintf(out, "wire mem_in_range = (addr >= MEM_BASE) && (addr < MEM_BASE + MEM_WORDS*4);\n");
         fprintf(out, "wire [31:0] mem_index = (addr - MEM_BASE) >> 2;\n");
         fprintf(out, "wire [31:0] mem_mask = (size == 2 ? 32'hffffffff : size == 1 ? 32'hffff : 32'hff) << (8*addr[1:0]);\n");
+        fprintf(out, "integer ready_seed = 1;\nreg mem_stall = 0;\n");
+        fprintf(out, "`ifdef RANDOM_READY\n");
+        fprintf(out, "always @(posedge clk) mem_stall <= ($random(ready_seed) & 3) != 0;\n");
+        fprintf(out, "`endif\n");
         fprintf(out, "always @(posedge clk) begin\n");
         fprintf(out, "  if (!rstb) begin ready <= 0; rdata <= 0; end\n");
         fprintf(out, "  else begin\n");
-        fprintf(out, "    ready <= valid && mem_in_range;\n");
+        fprintf(out, "    ready <= valid && mem_in_range && !mem_stall;\n");
         fprintf(out, "    if (valid && mem_in_range) begin\n");
         fprintf(out, "      if (write) mem[mem_index] <= (mem[mem_index] & ~mem_mask) | ((wdata << (8*addr[1:0])) & mem_mask);\n");
         fprintf(out, "      else rdata <= mem[mem_index] >> (8*addr[1:0]);\n");
@@ -5290,6 +5300,10 @@ static void emit_testbench(const Config *cfg, int pc_bits)
         fprintf(out, "  mem[(%s%s - MEM_BASE) >> 1] = RA0;\n",
                 reg_names[tgt->stack_register], initial_suffix());
     }
+    if (cfg->init_mem)
+        /* The initial image is the linker's data window; the testbench RAM is
+         * indexed from MEM_BASE, so the same word order applies. */
+        fprintf(out, "  $readmemh(\"%s\", mem);\n", cfg->init_mem);
     fprintf(out, "  #20 rstb = 1;\n  repeat (3) @(posedge clk);\n  setb = 1;\n");
     fprintf(out, "  wait (idle === 1'b1);\n");
     if (usable_c_variable_count()) {
@@ -5297,6 +5311,7 @@ static void emit_testbench(const Config *cfg, int pc_bits)
         fprintf(out, "    assert (mem[init_index] === c_model_mem[init_index]) else $fatal(1,\"C behavior memory mismatch at word %%0d\", init_index);\n");
         fprintf(out, "  end\n");
     }
+    fprintf(out, "  $writememh(\"final.memh\", mem);\n");
     fprintf(out, "  $display(\"PASS: %%0d cycles\", cycles);\n  $finish;\nend\n\n");
     fprintf(out, "initial begin\n  repeat (MAX_CYCLES) @(posedge clk);\n");
     fprintf(out, "  assert (idle) else $fatal(1,\"Timeout at ASM:\\n%%s\", asm_line(pc));\n");
@@ -5313,6 +5328,7 @@ static void usage(FILE *out)
     fprintf(out, "  -s FILE       RISC-V objdump -S input (required)\n");
     fprintf(out, "  -o FILE       Verilog output, default stdout\n");
     fprintf(out, "  -tb FILE.sv   generate a testbench with ASM-line assertions\n");
+    fprintf(out, "  --init-mem FILE  seed the testbench RAM from a .memh image\n");
     fprintf(out, "  --debug-info FILE  readelf info,loc output for C-variable probes/assertions\n");
     fprintf(out, "  -top NAME     module name, default c2hdl\n");
     fprintf(out, "  -t CPU        rv32e, rv32em, rv32i, rv32im, or rv64i\n");
@@ -5350,6 +5366,7 @@ int main(int argc, char **argv)
     cfg.output = NULL;
     cfg.tb = NULL;
     cfg.debug_info = NULL;
+    cfg.init_mem = NULL;
     cfg.top = "c2hdl";
     cfg.cpu = "rv32e";
     cfg.clk = "clk";
@@ -5374,6 +5391,8 @@ int main(int argc, char **argv)
             cfg.tb = option_value(argc, argv, &i);
         else if (streq(argv[i], "--debug-info"))
             cfg.debug_info = option_value(argc, argv, &i);
+        else if (streq(argv[i], "--init-mem"))
+            cfg.init_mem = option_value(argc, argv, &i);
         else if (streq(argv[i], "-top"))
             cfg.top = option_value(argc, argv, &i);
         else if (streq(argv[i], "-t"))
@@ -5448,7 +5467,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "c2hdl: --axi is not implemented for target %s\n", cfg.cpu);
         return 2;
     }
-    if (cfg.opt1 && target_is_msp430()) {
+    if (cfg.opt1 && !target_is_riscv()) {
+        /* --opt1 rewrites RISC-V register-to-register chains.  The MSP430/ARM
+         * targets keep the architectural pc as the state register and their
+         * --opt merges pure runs, so accepting --opt1 would silently change
+         * nothing; reject it instead. */
         fprintf(stderr, "c2hdl: --opt1 is not implemented for target %s\n", cfg.cpu);
         return 2;
     }

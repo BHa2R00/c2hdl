@@ -2,30 +2,49 @@
 
 本文档是交给本地 AI 的实施与回归验证任务书。目标是扩展**当前 ISO C99 路线** `c2hdl.c` 以及用户使用的 `c2hdl.sh -arch` 接口，而不是给已弃用的 `asm2hdl.lisp` / `ilp.lisp` 增加另一套后端。
 
-当前状态：**部分完成，未达标。** MSP430 已能跑通 fibonacci benchmark；ARM 与
-m68k 后端尚未实现。
+当前状态：**ARMv4T/A32 与 MSP430 后端已实现并在本地 iverilog 下端到端验证；m68k 尚未实现。**
 
-已真实验证（`next/c2hdl`，合并 `origin/main` 后重跑）：
-- 工具链：`riscv32-unknown-linux-musl`、`msp430-elf`、`arm-none-eabi`、
-  `m68k-unknown-elf`，均 Gentoo 16.2.1，binutils 2.47，iverilog v13_0。
-- RV32 quicksort：base/opt/opt1 全通过，cycles 41317 -> 33189。
-- RV32 layout：base/opt/opt1/axi 全通过（small=0x1000 large=0x3000）。
-- MSP430 fibonacci（`example/fibonacci_msp.c`，16 位类型、有符号 k）：
-  24 条指令全部转换，未知指令数 0；iverilog 仿真得到
-  `a=987 b=1597 c=1597 k=-1`，与本机参考一致，638 cycles。
-- MSP430 软件乘法需显式链接
-  `/usr/lib/gcc/msp430-elf/16/430/libmul_none.a` + `libgcc.a`。
-- `arm-none-eabi` 即 TODO 6.1 指定工具链，本机已装且带 newlib；
-  `arm-unknown-elf` 在 GCC 16 已被上游移除（configure 报
-  `Configuration arm-unknown-elf not supported`），crossdev 无法构建。
+已真实验证（`next/c2hdl` 的 `local-msp430-work` 分支）：
+- 工具链：`riscv32-unknown-linux-musl` 16.2.1 20260926、
+  `msp430-elf` 与 `arm-none-eabi` 16.2.1 20261212，binutils 2.47，
+  iverilog v13_0，host cc 16.2.1。
+- `bash test-arch.sh all` 全通过（`--no-opt`/`--opt` × 固定/随机 `ready`
+  共四种组合，最终 RAM 逐字一致，未知指令 0）：
+  - rv32 `fibonacci.c`：base 10 / opt 8 / rnd 24 cycles，37 指令 -> 23 超状态。
+  - msp430 `fibonacci_msp.c`：base 638 / opt 638 / rnd 1183 cycles，
+    24 指令 -> 22 超状态；`a=987 b=1597 c=1597 k=-1`。
+  - msp430 `msp430_directed.c`：base 785 / opt 648 / rnd 1214 cycles，
+    68 指令 -> 56 超状态；18 个结果值与宿主机参考编译逐个相符
+    （`.b/.w`、16 位回绕、全部寻址模式、标志边界、call/ret/递归、
+    libgcc 多字辅助例程）。
+  - arm `fibonacci_arm.c`：base 684 / opt 683 / rnd 1241 cycles，
+    39 指令 -> 34 超状态；`a=987 b=1597 c=1597 k=-1`。
+  - arm `arm_directed.c`：base 1089 / opt 922 / rnd 1763 cycles，
+    130 指令 -> 91 超状态；24 个结果值与宿主机参考编译逐个相符
+    （数据处理与移位操作数、全部谓词与 NZCV 边界、byte/half/word 与符号
+    扩展 load/store、pre/post-index 与写回、stm/ldm/push/pop、bl/bx/递归、
+    pc 相对字面量池、间接调用）。
+- RV32 控制组未退化：quicksort C 探针与 ILP 回归 base/opt/opt1 全通过
+  （cycles 41317 -> 33189），layout 回归 base/opt/opt1/axi 全通过
+  （small=0x1000 large=0x3000）。
+- MSP430 软件乘法/除法的辅助例程来自
+  `/usr/lib/gcc/msp430-elf/16/430/libmul_none.a` + `libgcc.a`，
+  `test-arch.sh` 显式链接，最终 objdump 无未解析符号。
+- `-mabi` 对 msp430/arm 报错退出；`--opt1` 与 `--axi` 对新目标在 CLI 明确
+  拒绝；未映射指令/寻址方式/谓词一律报错（含原 asm 行与 PC），不生成 NOP。
 
-明确未完成（不得视为已支持）：
-- MSP430 只跑过 fibonacci 一个 benchmark；双访存、`movem` 之外的形式、
-  随机 `ready` 反压、`--no-opt`/`--opt` 差分（MSP430 目前两种模式都走扁平
-  状态机，优化器还不理解配对微步骤）、标志定向测试均未做。
-- ARM 后端完全未实现（只有 `arm.ld` 与 `example/fibonacci_arm.c`）。
-- m68k 后端完全未实现。
-- `c2hdl.sh -arch` 与 `test-arch.sh` 未做，README 支持矩阵未更新。
+仍未完成（不得视为已支持）：
+- m68k 后端完全未实现（只有 `arm.ld` 之外的 TODO 规划）。
+- MSP430/ARM 的 `--opt` 只做“纯寄存器直线段合并”，没有 RV32 那样的
+  dense `mealy_state` 超状态调度与 `--opt1`；两目标都保持架构 `pc` 作为
+  状态寄存器，配对微步骤由内部 `msp_step` 选择。
+- MSP430/ARM 不支持 `--axi`，也未做 DWARF C 变量探针与独立行为参考模型的
+  回归（目前只用最终 RAM 与宿主机 golden 对比）。
+- ARM 未覆盖 64 位乘加 `umull/umlal/smull/smlal`、`swp`、cp15 协处理器与
+  异常模型；`bx`/`ldr pc` 之外的异常返回语义不在首阶段范围。
+- ARM 多寄存器传送要求基址不在寄存器列表中，且 `stm` 保存 `pc` 会报错。
+- MSP430 的 32 位类型需要 `libmul_none.a`/`libgcc.a`，`-mhwmult` 不作为
+  硬件外设建模；MSP430X、20 位地址、中断与低功耗语义均拒绝。
 
 ## 0. 背景、边界与完成标准
 

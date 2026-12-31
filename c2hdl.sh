@@ -25,8 +25,8 @@ show_help() {
   echo ""
   echo "Options:"
   echo "  -h, --help       Show this help message"
-  echo "  -arch <arch>     rv32e (default) or msp430"
-  echo "  -mabi <abi>      RISC-V ABI (default: ilp32e); rejected for msp430"
+  echo "  -arch <arch>     rv32e (default), msp430 or arm"
+  echo "  -mabi <abi>      RISC-V ABI (default: ilp32e); rejected for msp430/arm"
   echo "  -cc <compiler>   Compiler path (default: from -arch)"
   echo "  -o <file.o>      Output object file name"
   echo "  -ld <file.ld>   Linker script for -T (default: mem.ld)"
@@ -110,6 +110,11 @@ if [[ "$ARCH" == "msp430" ]]; then
   : "${OBJDUMP:=${MSP430_PREFIX:-msp430-elf}-objdump}"
   : "${OBJCOPY:=${MSP430_PREFIX:-msp430-elf}-objcopy}"
   DEFAULT_LD_SCRIPT="msp430.ld"
+elif [[ "$ARCH" == "arm" || "$ARCH" == "armv4t-a32" ]]; then
+  : "${CC:=${ARM_PREFIX:-arm-none-eabi}-gcc}"
+  : "${OBJDUMP:=${ARM_PREFIX:-arm-none-eabi}-objdump}"
+  : "${OBJCOPY:=${ARM_PREFIX:-arm-none-eabi}-objcopy}"
+  DEFAULT_LD_SCRIPT="arm.ld"
 else
   : "${CC:=riscv32-linux-gnu-gcc}"
   : "${OBJDUMP:=riscv32-linux-gnu-objdump}"
@@ -119,7 +124,7 @@ fi
 if [[ -z "$LD_SCRIPT_SET" ]]; then
   LD_SCRIPT="$DEFAULT_LD_SCRIPT"
 fi
-if [[ "$ARCH" == "msp430" && -n "$MABI_SET" ]]; then
+if [[ ( "$ARCH" == "msp430" || "$ARCH" == "arm" || "$ARCH" == "armv4t-a32" ) && -n "$MABI_SET" ]]; then
   echo "c2hdl.sh: -mabi is a RISC-V option and does not apply to $ARCH" >&2
   exit 2
 fi
@@ -172,6 +177,12 @@ echo "Processing list: ${C_FILES[*]} -> $GCOBJ"
 if [[ "$ARCH" == "msp430" ]]; then
   TARGET_FLAGS=(-mcpu=msp430 -mhwmult=none)
   LINK_RELAX=()
+elif [[ "$ARCH" == "arm" || "$ARCH" == "armv4t-a32" ]]; then
+  # ARMv4T A32 only: fixed 32-bit instructions, AAPCS, soft float, no PIC.  The
+  # disassembly is checked for Thumb/ARMv5+ instructions by the ARM parser, which
+  # rejects anything it does not model instead of emitting a NOP.
+  TARGET_FLAGS=(-march=armv4t -marm -mfloat-abi=soft -fno-pic -fno-pie)
+  LINK_RELAX=()
 else
   TARGET_FLAGS=(-march=${ARCH} -mabi=${MABI})
   LINK_RELAX=(-Wl,--no-relax)
@@ -214,7 +225,7 @@ fi
 # -S splits it and drops the head (e.g. "mov #-13, &0x1002" loses its second
 # word).  -d decodes only from symbol boundaries and is complete; the converter
 # does not need the source lines, they only became -g comments in the HDL.
-if [[ "$ARCH" == "msp430" ]]; then
+if [[ "$ARCH" == "msp430" || "$ARCH" == "arm" || "$ARCH" == "armv4t-a32" ]]; then
   $OBJDUMP -d --no-show-raw-insn "$DUMP_SRC" \
     | sed -E 's/([0-9a-f]+) </ 0x\1 </g' \
     | tee "$DUMP"
@@ -265,9 +276,9 @@ if [[ ! -x "$C2HDLC" ]]; then
 fi
 for name in "${U_NAMES[@]}"; do
     echo "Generating Verilog for entry: $name"
-    if [[ "$ARCH" == "msp430" ]]; then
-      # asm2hdl.lisp is the deprecated RISC-V flow, so MSP430 always uses the
-      # C route: --no-opt unless -ilp asked for the merged superstates.
+    if [[ "$ARCH" == "msp430" || "$ARCH" == "arm" || "$ARCH" == "armv4t-a32" ]]; then
+      # asm2hdl.lisp is the deprecated RISC-V flow, so MSP430 and ARM always use
+      # the C route: --no-opt unless -ilp asked for the merged superstates.
       if [[ "$ILP" -eq 1 ]]; then
         M2HDLC_FLAG="--opt"
       else
