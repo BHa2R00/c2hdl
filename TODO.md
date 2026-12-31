@@ -68,17 +68,19 @@ example 清单（11 个 .c）：
 - [x] 不提交 `c2hdl_worker1.key`（`.gitignore` 已覆盖）；没有放宽比较、删指令或把未知指令变 NOP：
       `tests/regress.sh` 对任何 `unmapped instruction` 警告直接判 FAIL。
 - [x] 每阶段小提交并 push `main`（`origin/main` 已同步；以 `git log` 为准）。
-      README 支持矩阵已更新；`ARCHTODO.md` 的复选项回填仍未做完（见 §3）。
+      README 支持矩阵已更新；`ARCHTODO.md` 的复选项已按实测回填（见 §3）。
 - [x] 记录真实命令/工具链版本/周期数；未运行项不标完成。命令与版本见 `PERF.md` 头部。
 - [x] 先做控制组：`test-arch.sh rv32` / `test-c2hdl-quicksort.sh` / `test-c2hdl-layout.sh`
       在改动前后都 PASS（quicksort 41317->33189）。
 
 ## 3. 步骤 2：TODO.md → ARCHTODO.md
 - [x] `git mv TODO.md ARCHTODO.md`（保留规范全文与既有复选项），本文件成为新的 TODO.md。
-- [ ] 后续引用规范一律指向 `ARCHTODO.md`；完成项回填到 `ARCHTODO.md` 复选框。
-      **未完成**：`ARCHTODO.md` 的 139 个复选项还是开工前的状态，本轮实现
-      （ARM/MSP430 的 `--axi`、MSP430 flag/内存形式修复、ARM `--opt` 谓词分组）
-      没有回填进去。
+- [x] 后续引用规范一律指向 `ARCHTODO.md`；完成项回填到 `ARCHTODO.md` 复选框。
+      已回填：157 项里 85 项标 `[x]`、72 项仍 `[ ]`。只勾有实测依据的条目；
+      仍开放的包括 m68k 全部、MSP430/ARM 的稠密 `mealy_state` 与 `--opt1`、
+      flags 读写元数据与活性判断、微步骤 substep 调试编号、
+      MSP430 `pc/sp/sr/cg` 别名与 SP 字节自动递增规则、m68k 的
+      `c2hdl.sh`/`test-arch.sh`/linker script、`ARCHTODO §8.2/§8.3` 定向 fixture。
 
 ## 4. 步骤 1：rv32i / rv32im 在 example 下的全部 c→hdl 仿真回归
 4.1 转换器
@@ -205,7 +207,7 @@ example 清单（11 个 .c）：
 ## 9. 交付检查
 - [x] 工作树干净（仅 .gitignore 的 key/构建目录）；各阶段提交已 push `main`
       （本地与 `origin/main` 同步，以 `git log` 为准）。
-- [ ] `ARCHTODO.md` 复选项与 README 矩阵与实际一致。**README 矩阵已一致，
-      ARCHTODO 未回填**（见 §3）。
+- [x] `ARCHTODO.md` 复选项与 README 矩阵与实际一致。README 矩阵已一致；
+      ARCHTODO 已按本机实测逐条回填（85/157，其余保持未勾并在 §3 列出）。
 - [x] 汇总报告：`PERF.md` 记工具链版本与命令，8 example × 5 目标共 40 组 PASS、
       0 条 NOP 警告、base/opt/opt1 周期、仍被拒绝的项。
