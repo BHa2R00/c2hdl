@@ -961,8 +961,13 @@ static const char *msp_stack_register(void)
         : "r1";
 }
 
-static const char *msp_auto_step(int byte_form)
+static const char *msp_auto_step(const char *reg, int byte_form)
 {
+    /* SLAU445: @SP+ increments by 2 regardless of the .B/.W suffix, and PC
+     * likewise.  Only the general registers step by the access width. */
+    int index = register_index(reg);
+    if (index == 0 || index == 1)
+        return "2";
     return byte_form ? "1" : "2";
 }
 
@@ -1130,7 +1135,7 @@ static void msp_store_from_register(Instruction *item, const MspOperand *op,
     item->mem_wdata[0] = '\0';
     if (op->kind == MSP_OPERAND_INDIRECT_AUTO)
         (void)snprintf(item->mem_after, sizeof(item->mem_after), "%s <= %s + %s;",
-                       op->reg_name, op->reg_name, msp_auto_step(byte_form));
+                       op->reg_name, op->reg_name, msp_auto_step(op->reg_name, byte_form));
     msp_store_body(item, byte_form);
 }
 
@@ -1484,7 +1489,7 @@ static void translate_msp430(Instruction *item)
             if (src->kind == MSP_OPERAND_INDIRECT_AUTO)
                 (void)snprintf(item->mem_after, sizeof(item->mem_after),
                                "%s <= %s + %s;", src->reg_name, src->reg_name,
-                               msp_auto_step(byte_form));
+                               msp_auto_step(src->reg_name, byte_form));
             if (byte_form)
                 (void)snprintf(effect, sizeof(effect), "%s <= {8'd0, rdata_b};",
                                dst->text);
@@ -1513,7 +1518,7 @@ static void translate_msp430(Instruction *item)
             if (src->kind == MSP_OPERAND_INDIRECT_AUTO)
                 (void)snprintf(item->mem_after, sizeof(item->mem_after),
                                "%s <= %s + %s;", src->reg_name, src->reg_name,
-                               msp_auto_step(byte_form));
+                               msp_auto_step(src->reg_name, byte_form));
             msp_effective_address(dst, of, base);
             /* The store half is its own microstep; the head only reads. */
             msp_add_writeback(item, of, base, byte_form);
@@ -1644,7 +1649,7 @@ static void translate_msp430(Instruction *item)
             if (src->kind == MSP_OPERAND_INDIRECT_AUTO) {
                 (void)snprintf(effect.s, BODY_CAP, " %s <= %s + %s;",
                                src->reg_name, src->reg_name,
-                               msp_auto_step(byte_form));
+                               msp_auto_step(src->reg_name, byte_form));
                 has_effect = 1;
             }
             sb_printf(&srcbuf, "%s", "msp_ld");
@@ -1721,7 +1726,7 @@ static void translate_msp430(Instruction *item)
                 sb_init(&eff);
                 if (dst->kind == MSP_OPERAND_INDIRECT_AUTO)
                     sb_printf(&eff, "%s <= %s + %s; ", dst->reg_name,
-                              dst->reg_name, msp_auto_step(byte_form));
+                              dst->reg_name, msp_auto_step(dst->reg_name, byte_form));
                 msp_add_substep(item, 1, byte_form ? 1 : 2, dof, dbase, "",
                                 "msp_tmp", eff.s);
                 free(eff.s);
