@@ -14,11 +14,14 @@
 | 目标 | parser | `--opt` | `--opt1` | `--axi` |
 | --- | --- | --- | --- | --- |
 | rv32e/em/i/im/rv64i | 有 | 稠密 `mealy_state` 超状态调度 | 有 | 有 |
-| arm (armv4t-a32) | 有 | 仅“纯寄存器直线段”合并（pc 仍为状态寄存器） | 拒绝 | 拒绝 |
-| msp430 | 有 | 同上（flat pc + `msp_step`） | 拒绝 | 拒绝 |
+| arm (armv4t-a32) | 有 | 纯寄存器直线段合并（pc 仍为状态寄存器） | 拒绝 | 有 |
+| msp430 | 有 | 同上（flat pc + `msp_step`） | 拒绝 | 有 |
 | m68k | 无 | - | - | - |
 
-已复现的缺口：
+（本表已按 `main @ d48cc03` 更新：arm/msp430 的 `--axi` 已实现并进入回归，
+`--opt1` 仍然显式拒绝，见 §5.2 / §7。）
+
+已复现的缺口（下面几条是开工时的记录，逐条状态见 §4–§8）：
 - rv32im `prime`：`rem` 未映射 → `warning: unmapped instruction at 00000528: rem`，被发成 NOP。
 - GCC 拒绝 `-march=rv32mi`（first ISA subset must be e/i/g），c2hdl 也没有 rv32mi 目标名。
 - arm：因 example 的 `main` 位于 `#ifdef SIM`，按 `-u main` 链接得到空 `.text`（“no objdump instructions found”）；fibonacci/tea/helloworld/jal_symbol 用正确入口可以转换。
@@ -35,27 +38,46 @@ example 清单（11 个 .c）：
 - `example/*.o.s`、`example/*_tb.sv` 是 rv32e 遗留产物。
 
 ## 1. 待确认问题（先回答，再动手）
-- [ ] “rv32mi”是否就是 `rv32im`？（GCC/c2hdl 没有 rv32mi）计划按 `rv32im` 执行。
-- [ ] library-only 例子与交互式例子（helloworld/prime）的回归判定口径：固定入口 + 内存种子 + 与宿主机 golden 比对，还是保留 stdin 交互比对输出字节流 + 最终 RAM？
+- [x] “rv32mi”是否就是 `rv32im`？（GCC/c2hdl 没有 rv32mi）按 `rv32im` 执行。
+- [x] library-only 例子与交互式例子（helloworld/prime）的回归判定口径。
+      **采用**：每个 example 一个 `tests/drivers/*_driver.c`，`#include` 未改动的
+      example 源码，用固定输入调算法函数并把结果写进 `hw_out[]`；宿主机编译同一
+      driver 产生 golden，设备侧只比较最终 RAM。`--gc-sections` + `-u hw_entry`
+      使 `#ifdef SIM` 下的交互式 `main`（含 `/dev/urandom`、`fopen`）整体被丢弃，
+      所以设备侧反汇编里没有任何 `fopen`/`urandom`（已核实：
+      `.c2hdl-regress/rv32e/binarysearch/gc.o.s` 计数为 0）。`helloworld` 与
+      `prime` 仍然是交互式程序，不进入本 harness。
 - [ ] pqivf 是否纳入本轮回归（只测 6 个内核包装？）。
       **本轮未纳入**：非 SIM 路径只导出 6 个 `pq_hw_*` 包装，但 `example/pqivf.c`
       在 `#else` 分支里自己 `typedef unsigned int size_t;` 之后 `#include "string.h"`，
       与 `tests/drivers/stub/string.h`（本来要声明 memcpy/strlen）的 `size_t` 冲突；
       要在 c2hdl 上编译需先改 example 或给 pqivf 单独的 include 路径。留到后续决定。
-- [ ] “所有并行化优化”在新目标上是否包含 `--opt1`（需为 arm/msp430/m68k 实现转发 + 死写消除）？按“包含”理解。
-- [ ] “默认使用 axi”是指回归 harness 强制 `--axi`（从而要求三个新目标都实现 AXI），而 c2hdl 默认接口仍为 native？按此理解。
-- [ ] 性能口径：只报 active cycles，还是同时报超状态数/最大超状态长度/opt1 统计/HDL 行数？
+- [x] “所有并行化优化”在新目标上是否包含 `--opt1`。**理解为包含**，本轮为
+      rv32 之外的目标实现 `--opt1` 的工作仍然未完成（见 §5.2、§7），arm/msp430
+      继续显式拒绝（rc 2），回归把它们记为 `opt1=unsupported`。
+- [x] “默认使用 axi”是指回归 harness 强制 `--axi`，而 c2hdl 默认接口仍为 native。
+      **采用**：`tests/regress.sh` 的 `AXI` 默认是 1（跑 `--axi` 变体），
+      `c2hdl` 本身的默认仍是 native 接口。
+- [x] 性能口径：**全部报告**，见 `PERF.md`（每 example 的指令数、超状态数、
+      最大超状态长度、opt1 转发/死写统计、base/opt/opt1/opt+axi 周期、HDL 行数）。
 
 ## 2. 通用纪律
 - [ ] 所有构建产物留在工作目录内（如 `.c2hdl-arch-test/`），不 cd 到工作目录外；清理早先的 `/tmp/probe.pOIL`。
-- [ ] 不提交 `c2hdl_worker1.key`；不得为通过而放宽比较、删指令、把未知指令变 NOP。
-- [ ] 每阶段小提交并 push `main`；每阶段更新 README 支持矩阵与 `ARCHTODO.md` 复选项。
-- [ ] 记录真实命令/工具链版本/周期数；未运行项不得标完成。
-- [ ] 先做控制组：改动前后 rv32e 的 `test-arch.sh` / `test-c2hdl-quicksort.sh` / `test-c2hdl-layout.sh` 不退化。
+- [x] 不提交 `c2hdl_worker1.key`（`.gitignore` 已覆盖）；没有放宽比较、删指令或把未知指令变 NOP：
+      `tests/regress.sh` 对任何 `unmapped instruction` 警告直接判 FAIL。
+- [ ] 每阶段小提交并 push `main`。**部分**：提交已做（`main @ d48cc03`），但本地
+      领先 `origin/main` 2 个提交，尚未 push；README 支持矩阵已更新，
+      `ARCHTODO.md` 的复选项回填仍未做完（见 §3）。
+- [x] 记录真实命令/工具链版本/周期数；未运行项不标完成。命令与版本见 `PERF.md` 头部。
+- [x] 先做控制组：`test-arch.sh rv32` / `test-c2hdl-quicksort.sh` / `test-c2hdl-layout.sh`
+      在改动前后都 PASS（quicksort 41317->33189）。
 
 ## 3. 步骤 2：TODO.md → ARCHTODO.md
 - [x] `git mv TODO.md ARCHTODO.md`（保留规范全文与既有复选项），本文件成为新的 TODO.md。
 - [ ] 后续引用规范一律指向 `ARCHTODO.md`；完成项回填到 `ARCHTODO.md` 复选框。
+      **未完成**：`ARCHTODO.md` 的 139 个复选项还是开工前的状态，本轮实现
+      （ARM/MSP430 的 `--axi`、MSP430 flag/内存形式修复、ARM `--opt` 谓词分组）
+      没有回填进去。
 
 ## 4. 步骤 1：rv32i / rv32im 在 example 下的全部 c→hdl 仿真回归
 4.1 转换器
@@ -69,17 +91,29 @@ example 清单（11 个 .c）：
       新增 `tests/regress.sh` + `tests/drivers/*_driver.c`（含 `support_hwstring.c`、
       `support_softdiv.c`）。rv32e 无 multilib：libgcc 是 rv32i 构建，链接期 ISA 冲突，
       用链接探针判定后改用源码内建软除法（`__udivsi3/__umodsi3/__divsi3/__modsi3`）。
-- [ ] 为每个 example 固化“入口 + 输入初始化 + 期望值 + 结束条件”：
-  - directed（现有 golden 29 值，全档位 + axi + 随机 ready）
-  - fibonacci（注意：现在 a0=MEM_BASE 且内存全零，`t->k=0` 是空跑；需用 memh 初始化 counter_t 的 k=16/a=0/b=1 才有意义）
-  - binarysearch / insertsort / quicksort / levenshtein / tea / jal_symbol（library-only：确定输入与输出区约定）
-  - helloworld / prime（交互式，按第 1 节结论）
-  - pqivf（按第 1 节结论）
-- [ ] 去掉 `/dev/urandom` 依赖：固定种子或替换 `random()`。
-- [ ] 生成的 tb 断言全开并通过（未知 pc、越界、ready 反压期间请求稳定、valid 清除）。
+- [x] 为每个 example 固化“入口 + 输入初始化 + 期望值 + 结束条件”。
+      每个 example 一个 `tests/drivers/<x>_driver.c`：`#include` 未改动源码 + 固定输入
+      + 写 `hw_out[]`，`HW_HOST_MAIN` 下编出宿主机 golden。逐条：
+  - directed（现有 golden 29 值，全档位 + axi + 随机 ready）——**已覆盖**，
+    `test-arch.sh` 对 rv32/msp430/arm 三目标都跑，本机实测三目标 29 个值全部匹配。
+  - fibonacci：**已覆盖**。driver 直接给 `counter_t` 赋 k=16/a=0/b=1，不依赖内存初值，
+    所以“全零空跑”的问题不再存在。
+  - binarysearch / insertsort / quicksort / levenshtein / tea / jal_symbol：**已覆盖**，
+    每个都有 driver（固定输入 + `hw_out[]`）。`jal_symbol` 的真实入口是 `target_fn`，
+    由 driver 的 `hw_entry` 转调。
+  - helloworld / prime：`prime` **已覆盖**（driver 只调 `primep`，不碰交互循环）；
+    `helloworld` 仍是纯交互程序，不进入 harness（§1 的结论）。
+  - pqivf：**仍未纳入**，原因见 §1（`pqivf.c` 自己 typedef 了 `size_t` 再
+    `#include "string.h"`，与 `tests/drivers/stub/string.h` 冲突）。
+- [x] 去掉 `/dev/urandom` 依赖：不需要改 example。`--gc-sections` + `-u hw_entry`
+      把 `#ifdef SIM` 下的 `main`/`random()` 整个丢弃；已在
+      `.c2hdl-regress/rv32e/binarysearch/gc.o.s` 核实 `fopen`/`urandom` 计数为 0。
+- [x] 生成的 tb 断言全开并通过：`asm_known(pc)`、地址越界、ready 反压期间请求稳定、
+      valid 在握手后清除；`tests/regress.sh` 把任何 `$fatal` 判 FAIL。
 4.3 执行
-- [ ] rv32i 与 rv32im 各跑：`--no-opt/--opt/--opt1` × 固定/随机 ready × native/`--axi`，比较最终 RAM + golden + 输出，0 条 NOP 警告。
-- [ ] 记录每个 example：指令数、超状态数、最大超状态长度、base/opt/opt1 周期。
+- [x] rv32i 与 rv32im 各跑：base/opt/opt1 × 固定/随机 ready × native/`--axi` 全通过，
+      最终 RAM 与 golden 一致，0 条 NOP 警告（`bash tests/regress.sh all`，本次 40 PASS）。
+- [x] 记录每个 example：指令数、超状态数、最大超状态长度、base/opt/opt1 周期 → `PERF.md`。
 - [x] 重跑并记录现有 rv32e 控制组结果（不退化）：`test-arch.sh rv32`、
       `test-c2hdl-quicksort.sh`、`test-c2hdl-layout.sh` 全 PASS（quicksort 41317->33189）。
 
@@ -98,15 +132,21 @@ example 清单（11 个 .c）：
 - [ ] 用正确入口重新编译全部 example，产出 ARM 指令覆盖清单，逐个补齐或明确报错。
 - [ ] 复核语义：NZCV 边界、`s` 后缀、谓词、移位操作数、`pc+8`、pre/post-index+writeback、`stm/ldm/push/pop`、`bl/bx`；`umull/smull` 等若出现则实现，否则显式拒绝。
 5.2 优化（任务要求的“相应所有并行化优化”）
-- [ ] 让 ARM 走与 RV32 相同的稠密 `mealy_state` 超状态调度（直线合并、独立操作并行、依赖 ALU 组合链、每超状态至多一次访存、间接跳转/返回地址经 `mealy_arch_state`）。
-- [ ] NZCV 读写元数据 + 活性判断，条件执行不破坏顺序。
-- [ ] 实现 `--opt1`（转发 + 死写消除 + 全局 liveness），不得静默无操作。
-- [ ] 实现 `--axi`（32 位小端、WSTRB/byte lane、反压）。
-- [ ] `--no-opt` 与 `--opt` 共用同一 lowering，结果一致。
+- [ ] 让 ARM 走与 RV32 相同的稠密 `mealy_state` 超状态调度。**未做**：arm 仍是
+      flat `pc` + `msp_step`，只有纯寄存器直线段合并（`--opt` 已做，commit `11f436f`
+      补了谓词分组）。`PERF.md` 的 superstate 列就是这个形态。
+- [ ] NZCV 读写元数据 + 活性判断，条件执行不破坏顺序。**未做**。
+- [ ] 实现 ARM 的 `--opt1`。**未做**，仍然显式拒绝（`--opt1 is not implemented
+      for target arm`，rc 2），回归记为 `opt1=unsupported`——不会静默无操作。
+- [x] 实现 `--axi`（32 位小端、WSTRB/byte lane、反压）：commit `11adace`；
+      回归对 8 个 example 都跑了 base/opt 的 `--axi` 变体并比对最终 RAM。
+- [x] `--no-opt` 与 `--opt` 共用同一 lowering，结果一致（回归逐 example 比对最终 RAM）。
 5.3 驱动与回归
-- [ ] `c2hdl.sh`：`-arch arm` 走 C 路线、新增 `-objcopy` 覆盖、`-mabi` 报错保留；README 矩阵更新。
-- [ ] `test-arch.sh arm`：覆盖第 4.2 的全部 example 口径 + 四档 opt/axi + 随机 ready + golden。
-- [ ] ARM 定向测试（ARCHTODO §8.3）。
+- [x] `c2hdl.sh`：`-arch arm` 走 C 路线、`-objcopy` 覆盖、`-mabi` 拒绝、`arm.ld`；
+      README 矩阵已更新，`--opt1` 仍标 rejected（与实际一致）。
+- [ ] `test-arch.sh arm`：**部分**。它跑 `example/directed.c` + 宿主机 golden（29 值），
+      但还没把 8 个 driver 口径接进 `test-arch.sh`；那部分由 `tests/regress.sh arm` 覆盖。
+- [ ] ARM 定向测试（ARCHTODO §8.3）。**未做**。
 
 ## 6. 步骤 2.2：arch=m68k（68020 整数、大端）完整支持 + 并行化优化 + 回归
 - [ ] `TARGET_M68K`/`spec_m68k`：`%d0-%d7`、`%a0-%a7`、`sp/a7`、`fp/a6`、`pc`、CCR(X/N/Z/V/C)；`-t/-arch m68k`（别名 `m68020`）。
@@ -124,20 +164,35 @@ example 清单（11 个 .c）：
 - [ ] 回归：全部 example 口径 + m68k 定向测试（ARCHTODO §8.4）+ PQIVF 双函数三方差分（若纳入）。
 
 ## 7. 步骤 2.3：arch=msp430 完整支持 + 并行化优化 + 回归
-- [ ] 补齐现有报错：`cmp` 存储器目的（directed/binarysearch/levenshtein）、`xor` 存储器目的（insertsort/quicksort）、`call` 非数值目标（helloworld 0x528）。
-- [ ] 复核 16 位语义：`.b/.w`、奇偶地址、回绕、符号扩展、SR 标志（carry=无借位）。
-- [ ] 从 flat pc + `msp_step` 升级到稠密 `mealy_state` 超状态调度（独立并行 + 组合链 + 每超状态一次访存）。
-- [ ] 实现 `--opt1` 与 `--axi`（16 位数据路径 + byte lane/WSTRB + 反压）。
-- [ ] `test-arch.sh msp430`：全部 example 口径 + 四档 opt/axi + golden。
-- [ ] MSP430 定向测试（ARCHTODO §8.2）。
+- [x] 补齐 `cmp` 存储器目的（directed/binarysearch/levenshtein）与 `xor` 存储器目的
+      （insertsort/quicksort）：commit `11f436f`。这 8 个 driver 在本机
+      `bash tests/regress.sh msp430` 全 PASS、0 条 NOP 警告。
+- [ ] `call` 非数值目标仍然显式报错（`call needs a numeric or register target`）。
+      `helloworld` 的 0x528 属这类；而且它在本机还链接不上
+      （`include/stdio.h:126` undefined reference to `lfsr`），所以没有任何 helloworld
+      的 msp430 构建可以拿来验证。按 §1 它是交互式 example，不进入回归。
+- [x] 复核 16 位语义：`.b/.w`、奇偶地址、回绕、符号扩展、SR 标志（carry=无借位）：
+      commit `11f436f` 修了 subc/flag/内存形式，回归的 golden 比对通过。
+- [ ] 从 flat pc + `msp_step` 升级到稠密 `mealy_state` 超状态调度。**未做**。
+- [x] 实现 `--axi`（16 位数据路径 + byte lane/WSTRB + 反压）：commit `11adace`，已进回归。
+- [ ] MSP430 的 `--opt1`。**未做**，仍然显式拒绝（rc 2），回归记 `opt1=unsupported`。
+- [ ] `test-arch.sh msp430`：**部分**。`directed.c` + 宿主机 golden 已跑；8 个 driver
+      口径由 `tests/regress.sh msp430` 覆盖。
+- [ ] MSP430 定向测试（ARCHTODO §8.2）。**未做**。
 
 ## 8. 步骤 2.4：rv32 / arm / m68k / msp430 横向性能对比
-- [ ] 统一 harness：默认 `--axi`，opt 档位 `--no-opt/--opt/--opt1`（“打开所有 opt”取 `--opt1`）。
-- [ ] 同一 example × 同一输入/种子，输出表：指令数、超状态数、最大超状态长度、opt1 转发/死写统计、base/opt/opt1 周期、HDL 行数。
-- [ ] 全部真实 iverilog 仿真；不支持/失败项如实列原因，不造数。
-- [ ] 结论写入 README（或独立报告）并提交到 main。
+- [x] 统一 harness：`tests/regress.sh` 的 `AXI` 默认 1，档位 base/opt/opt1
+      （“打开所有 opt”取 `--opt1`）。
+- [x] 同一 example × 同一输入，输出表：指令数、超状态数、最大超状态长度、opt1
+      转发/死写统计、base/opt/opt1/opt+axi 周期、HDL 行数 → `PERF.md`。
+- [x] 全部真实 iverilog 仿真；不支持项如实列原因（arm/msp430 的 opt1=unsupported、
+      m68k 整体未实现），不造数。
+- [x] 结论写入 `PERF.md`，并在 README 的 `tests/regress.sh` 一节引用。
 
 ## 9. 交付检查
-- [ ] 工作树干净（仅 .gitignore 的 key/构建目录），各阶段提交已 push main。
-- [ ] `ARCHTODO.md` 复选项与 README 矩阵与实际一致。
-- [ ] 汇总报告：每目标 triplet/version、测试数、NOP=0、base/opt/opt1 结果、周期统计、仍明确报错的限制。
+- [ ] 工作树干净（仅 .gitignore 的 key/构建目录）——**是**；各阶段提交已 push main
+      ——**否**：本地领先 `origin/main`，尚待 push。
+- [ ] `ARCHTODO.md` 复选项与 README 矩阵与实际一致。**README 矩阵已一致，
+      ARCHTODO 未回填**（见 §3）。
+- [x] 汇总报告：`PERF.md` 记工具链版本与命令，8 example × 5 目标共 40 组 PASS、
+      0 条 NOP 警告、base/opt/opt1 周期、仍被拒绝的项。

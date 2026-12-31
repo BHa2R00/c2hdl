@@ -301,7 +301,7 @@ build of the same driver.
 bash tests/regress.sh rv32e                 # one target, all examples, all variants
 bash tests/regress.sh rv32i
 VARIANTS="base opt1" bash tests/regress.sh rv32im
-AXI=0 RANDOM=0 EXAMPLES="quicksort" bash tests/regress.sh rv32i
+AXI=0 RANDOM_READY=0 EXAMPLES="quicksort" bash tests/regress.sh rv32i
 </pre>
 
 Each example has a driver in `tests/drivers/&lt;example&gt;_driver.c`. The driver
@@ -320,6 +320,17 @@ simulation assertion, a mismatch against the host reference, or a difference in
 final RAM between variants. The AXI and random-ready runs are checked but not
 printed; the reported line is the instruction count, the superstate statistics
 and the cycle counts for the plain runs.
+
+A variant the target rejects (`--opt1` on `arm` or `msp430`, which exits with
+status 2) is reported as `opt1=unsupported` and the rest of the target still
+runs. `bash tests/regress.sh all` walks every implemented target and skips the
+ones with no linker script yet (currently `m68k`) instead of failing; naming
+such a target explicitly still fails loudly.
+
+`PERF.md` collects one such aggregate run into tables: per-target, per-example
+instruction counts, superstate statistics, `--opt1` forwarding and dead-write
+counts, `--no-opt` / `--opt` / `--opt1` / `--opt --axi` cycle counts, and HDL
+line counts.
 
 The default example list is `binarysearch fibonacci insertsort jal_symbol
 levenshtein prime quicksort tea`.  `helloworld` is interactive (it polls the
