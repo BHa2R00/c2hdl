@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # C-route multi-target regression: rv32, msp430, arm.
 #
-# For each target and each test program the script:
+# For each target it runs two things:
+#   a) example/directed.c and example/fibonacci.c, built straight from the
+#      example source and compared against the host build of the same C
+#      (the golden lives in tests/golden_directed_out.c);
+#   b) every per-example driver in tests/drivers/, by delegating to
+#      tests/regress.sh, which covers all eight examples with --no-opt, --opt,
+#      --opt1 where the target has it, plus the --axi and random-ready variants.
+#
+# For each test program the script:
 #   1. builds a freestanding ELF with the target's own options and linker script
 #   2. disassembles it with the matching objdump
 #   3. converts the same .s twice (--no-opt and --opt) into HDL + testbench
@@ -245,6 +253,88 @@ target_setup() {
   esac
 }
 
+# arm_coverage <dir>: print the distinct mnemonics of every ARM device image
+# under <dir> and fail on anything c2hdl cannot decode, on a non-32-bit
+# encoding (Thumb), or on an ARMv5+/VFP/NEON instruction that armv4t cannot
+# contain.  The decode table here must mirror arm_is_base() in c2hdl.c.
+arm_coverage() {
+  local dir=$1
+  python3 - "$dir" <<'PY'
+import glob, re, sys
+root = sys.argv[1]
+BASES = ("and eor sub rsb add adc sbc rsc tst teq cmp cmn orr mov bic mvn "
+         "lsl lsr asr ror rrx mul mla "
+         "ldr str ldrb strb ldrh strh ldrsb ldrsh "
+         "ldm ldmia ldmib ldmda ldmdb stm stmia stmib stmda stmdb "
+         "push pop b bl bx").split()
+CONDS = "eq ne cs hs cc lo mi pl vs vc hi ls ge lt gt le".split()
+FORBIDDEN = ("blx", "ldrd", "strd", "pld", "swp", "clz", "qadd", "qsub",
+             "smla", "smul", "umaal", "mcr", "mrc", "cdp", "ldc", "stc",
+             "setend", "sdiv", "udiv", "mls", "movw", "movt", "bfi", "sbfx",
+             "ubfx", "rev", "rbit", "smc", "bkpt")
+def ok(m):
+    if m in BASES:
+        return True
+    if len(m) > 1 and m.endswith("s") and m[:-1] in BASES and m[:-1] != "bl":
+        return True
+    for c in CONDS:
+        if m.endswith(c) and len(m) > len(c):
+            b = m[:-len(c)]
+            if b in BASES or (len(b) > 1 and b.endswith("s") and b[:-1] in BASES):
+                return True
+    return False
+mnems = {}
+bad, forbidden, widths = [], [], []
+words = 0
+for path in sorted(glob.glob(root + "/**/gc.o.s", recursive=True)):
+    addrs = []
+    word_addrs = set()
+    for line in open(path):
+        m = re.match(r"\s+([0-9a-f]+):\t+(\S+)", line)
+        if not m:
+            continue
+        # A literal pool is emitted as ".word" inside .text; it is data, not
+        # an instruction, so remember where it sits and skip it.
+        if m.group(2) == ".word":
+            words += 1
+            word_addrs.add(int(m.group(1), 16))
+            continue
+        mm = re.match(r"[A-Za-z][A-Za-z0-9]*", m.group(2))
+        if not mm:
+            continue
+        addrs.append(int(m.group(1), 16))
+        mnems[mm.group(0)] = mnems.get(mm.group(0), 0) + 1
+        if mm.group(0) in FORBIDDEN:
+            forbidden.append((path, mm.group(0)))
+    # Every instruction must be exactly 4 bytes wide.  The only legal gap is a
+    # literal pool sitting inside .text, so require that every 4-byte slot the
+    # stride skips is in fact a .word line.  Anything else means a Thumb or
+    # variable-length encoding slipped in.
+    for a, b in zip(addrs, addrs[1:]):
+        slot = a + 4
+        while slot < b:
+            if slot not in word_addrs:
+                widths.append((path, a, b - a))
+                break
+            slot += 4
+for m in sorted(mnems):
+    if not ok(m):
+        bad.append(m)
+print("ARM mnemonics: %d distinct, %d instructions total, %d literal-pool words"
+      % (len(mnems), sum(mnems.values()), words))
+print("  " + " ".join("%s=%d" % (m, mnems[m]) for m in sorted(mnems)))
+if forbidden:
+    print("FAIL: ARMv5+/VFP/NEON mnemonic present: %r" % forbidden)
+if widths:
+    print("FAIL: Thumb or variable-width encodings: %r" % widths)
+if bad:
+    print("FAIL: mnemonics c2hdl cannot decode: %r" % bad)
+if bad or forbidden or widths:
+    raise SystemExit(1)
+print("PASS arm coverage: every mnemonic is decoded explicitly, all 32-bit ARMv4T")
+PY
+}
+
 run_selected() {
   local which=$1 target
   local targets=()
@@ -268,6 +358,16 @@ run_selected() {
       IFS=: read -r src sym golden <<< "$item"
       run_one "$target" "$src" "$sym" "$golden"
     done
+    # (b) all eight examples through their deterministic drivers.  rv32 is the
+    # rv32e target in tests/regress.sh, which is what step (a) converts here.
+    local regress_target=$target
+    [[ $target == rv32 ]] && regress_target=rv32e
+    echo "=== drivers: bash tests/regress.sh $regress_target ==="
+    BUILD_DIR="$BUILD/drivers-$regress_target" bash "$ROOT/tests/regress.sh" "$regress_target"
+    if [[ $target == arm ]]; then
+      echo "=== arm mnemonic coverage ==="
+      arm_coverage "$BUILD/drivers-arm"
+    fi
   done
 }
 
