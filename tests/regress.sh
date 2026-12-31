@@ -15,7 +15,12 @@
 #   EXAMPLES    space separated subset of driver names (default: all)
 #   VARIANTS    space separated subset of base opt opt1 (default: all three)
 #   AXI=0       skip the AXI4-Lite variants (default: run them)
-#   RANDOM=0    skip the random-ready variants (default: run them)
+#   RANDOM_READY=0  skip the random-ready variants (default: run them)
+#   RND=0       same as RANDOM_READY=0
+#
+# The switch is not called RANDOM: that is a bash builtin, so env RANDOM=0 is
+# silently ignored and the random-ready variants would never be skipped (or,
+# worse, never run when RANDOM_READY is compared against 1).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -27,7 +32,7 @@ HOSTCC=${HOSTCC:-cc}
 IVERILOG=${IVERILOG:-iverilog}
 VVP=${VVP:-vvp}
 AXI=${AXI:-1}
-RANDOM_READY=${RANDOM:-1}
+RANDOM_READY=${RANDOM_READY:-${RND:-1}}
 EXAMPLES=${EXAMPLES:-"binarysearch fibonacci insertsort jal_symbol levenshtein prime quicksort tea"}
 VARIANTS=${VARIANTS:-"base opt opt1"}
 
@@ -274,12 +279,12 @@ run_one() {
     run_variant "$work/$variant" "$variant" "${flag[@]}" || rc=$?
     if [[ $rc == 2 ]]; then echo "  SKIP $target/$driver $variant: not implemented"; continue; fi
     [[ $rc == 0 ]] || exit 1
-    if [[ $RANDOM_READY == 1 ]]; then
+    if [[ $RANDOM_READY != 0 && $RANDOM_READY != false ]]; then
       rc=0
       run_variant "$work/${variant}_rnd" "${variant}_rnd" "${flag[@]}" || rc=$?
       [[ $rc == 0 ]] || exit 1
     fi
-    if [[ $AXI == 1 ]]; then
+    if [[ $AXI != 0 && $AXI != false ]]; then
       rc=0
       run_variant "$work/${variant}_axi" "${variant}_axi" "${flag[@]}" --axi || rc=$?
       if [[ $rc == 2 ]]; then echo "  SKIP $target/$driver $variant_axi: not implemented"; else [[ $rc == 0 ]] || exit 1; fi
