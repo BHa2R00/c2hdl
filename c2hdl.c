@@ -857,6 +857,10 @@ static void msp_take_operand(const char **cursor, const char *end,
         *cursor = p;
         return;
     }
+    /* A displacement may be negative: objdump writes a stack slot below the
+     * frame pointer as "-8(r13)".  The sign is part of the offset token. */
+    if (p < end && (*p == '-' || *p == '+'))
+        ++p;
     while (p < end && (isalnum((unsigned char)*p) || *p == '_' || *p == '.'))
         ++p;
     if (p < end && *p == '(') {

@@ -11,19 +11,23 @@
 - `bash test-arch.sh all` 全通过（`--no-opt`/`--opt` × 固定/随机 `ready`
   共四种组合，最终 RAM 逐字一致，未知指令 0）：
   - rv32 `fibonacci.c`：base 10 / opt 8 / rnd 24 cycles，37 指令 -> 23 超状态。
-  - msp430 `fibonacci_msp.c`：base 638 / opt 638 / rnd 1183 cycles，
-    24 指令 -> 22 超状态；`a=987 b=1597 c=1597 k=-1`。
-  - msp430 `msp430_directed.c`：base 785 / opt 648 / rnd 1214 cycles，
-    68 指令 -> 56 超状态；18 个结果值与宿主机参考编译逐个相符
-    （`.b/.w`、16 位回绕、全部寻址模式、标志边界、call/ret/递归、
-    libgcc 多字辅助例程）。
-  - arm `fibonacci_arm.c`：base 684 / opt 683 / rnd 1241 cycles，
-    39 指令 -> 34 超状态；`a=987 b=1597 c=1597 k=-1`。
-  - arm `arm_directed.c`：base 1089 / opt 922 / rnd 1763 cycles，
-    130 指令 -> 91 超状态；24 个结果值与宿主机参考编译逐个相符
-    （数据处理与移位操作数、全部谓词与 NZCV 边界、byte/half/word 与符号
-    扩展 load/store、pre/post-index 与写回、stm/ldm/push/pop、bl/bx/递归、
+  - msp430 `directed.c`：base 5878 / opt 4736 / rnd 9561 cycles，
+    174 指令 -> 139 超状态；29 个结果值与同一份 C 的宿主机编译逐个相符
+    （`.b/.w`、16 位回绕、符号扩展、寄存器/立即/索引/绝对/符号/间接/@Rn+
+    寻址、标志边界与有符号比较、32 位多字加减与 libgcc 乘除、call/ret 递归、
+    fibonacci 循环）。
+  - arm `directed.c`：base 6120 / opt 5088 / rnd 10094 cycles，
+    152 指令 -> 111 超状态；同样的 29 个结果值与宿主机一致
+    （数据处理与移位操作数、谓词与 NZCV 边界、byte/half/word 与符号扩展
+    load/store、pre/post-index 与写回、stm/ldm/push/pop、bl/bx/递归、
     pc 相对字面量池、间接调用）。
+  - rv32 `directed.c`：base 5940 / opt 3648 / rnd 9368 cycles，
+    188 指令 -> 76 超状态；同样的 29 个结果值与宿主机一致：同一份 C 在三种
+    架构上得到完全相同的数值。
+- 输入 C 代码不按架构分叉：`example/directed.c` 是唯一一份、只用
+  `include/stdint.h` 显式宽度类型的可移植 C99，rv32/msp430/arm 编译同一文件；
+  `include/stdint.h` 改为由编译器预定义宏推导，`uint32_t` 在三种目标上都是
+  32 位（ARM/MSP430 的 `int` 是 16 位）。
 - RV32 控制组未退化：quicksort C 探针与 ILP 回归 base/opt/opt1 全通过
   （cycles 41317 -> 33189），layout 回归 base/opt/opt1/axi 全通过
   （small=0x1000 large=0x3000）。

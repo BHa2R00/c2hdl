@@ -268,11 +268,21 @@ target's own options and linker script, disassembles it, converts the same
 random `ready` backpressure, via `-DRANDOM_READY`). It fails on any unmapped
 instruction warning, mismatch between `--no-opt` and `--opt` final RAM, change
 caused by random backpressure, or timeout, and prints the instruction and
-superstate counts plus both cycle counts. The directed MSP430 and ARM tests
-(`example/msp430_directed.c`, `example/arm_directed.c`) additionally compare a
-volatile result array against the same source compiled for the host
-(`tests/golden_msp_out.c`, `tests/golden_arm_out.c`), so the 16-bit MSP430 and
-32-bit ARM semantics are checked against an independent architectural reference.
+superstate counts plus both cycle counts.
+
+The regression inputs are the ordinary example programs, compiled unchanged for
+every target. `example/directed.c` is portable C99 that uses only the
+explicit-width types from `include/stdint.h`; it is the same file for rv32,
+MSP430 and ARM, and it is never duplicated per architecture. `test-arch.sh`
+compiles that same source for the host (`tests/golden_directed_out.c`), runs it,
+and compares the values the generated hardware leaves in memory, so the 16-bit
+MSP430 and 32-bit ARM results are checked against an independent architectural
+reference taken from identical C.
+
+`include/stdint.h` derives every typedef from the compiler's predefined
+`__INTn_TYPE__` macros, so `uint32_t` is 32 bits on every target: on MSP430 and
+ARM `int` is 16 bits, and a hardcoded `typedef int int32_t` would have silently
+made portable C miscompile there.
 
 ### C-only quicksort semantic regression
 

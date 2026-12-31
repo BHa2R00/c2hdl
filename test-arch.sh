@@ -129,13 +129,15 @@ run_one() {
   br=$(sed -n 's/^PASS: *\([0-9]*\) cycles/\1/p' "$work/base_rnd/sim.log" | tail -1)
   echo "PASS $target $(basename "$src"): cyc base=$bc opt=$oc rnd=$br; RAM identical"
 
-  # Optional golden check: when the test exposes a volatile result array, the
-  # same source built for the host produces the architectural expected values.
+  # Golden check: the very same source file, built for the host, produces the
+  # architectural expected values -- no per-target C copy is involved.  Only
+  # the width of one RAM word differs between targets, and it is already known
+  # here as TARGET_WORD_BYTES.
   if [[ -n ${TARGET_GOLDEN:-} ]]; then
     local out_sym=${TARGET_GOLDEN%%:*}
     local rest=${TARGET_GOLDEN#*:}
     local count=${rest%%:*}
-    local bytes=${rest##*:}
+    local width=${rest##*:}
     local out_addr
     out_addr=$("$TARGET_OBJDUMP" -t "$work/gc.o" \
       | awk -v s="$out_sym" '$NF == s { print $1; exit }')
@@ -144,27 +146,37 @@ run_one() {
     # libc ones (stdio.h has no write/fwrite), and the golden build uses the
     # real host libc.
     "$HOSTCC" -std=c99 -O1 -w \
-      "$ROOT/tests/golden_$out_sym.c" "$src" -o "$work/golden" \
-      2>/dev/null || {
-        echo "FAIL $target: cannot build host golden for $out_sym" >&2
+      "$ROOT/tests/golden_directed_out.c" "$src" -o "$work/golden" || {
+        echo "FAIL $target: cannot build the host reference" >&2
         exit 1
       }
     "$work/golden" > "$work/golden.txt"
     python3 - "$work/base/final.memh" "$work/golden.txt" "$mem_base" \
-      "$out_addr" "$count" "$bytes" <<'PYH'
+      "$out_addr" "$count" "$width" "$TARGET_WORD_BYTES" <<'PYH'
 import sys
-memh, gold, mem_base, out_addr, count, bytes_per = sys.argv[1:]
+memh, gold, mem_base, out_addr, count, width, word_bytes = sys.argv[1:]
 mem_base, out_addr = int(mem_base, 16), int(out_addr, 16)
-count, bytes_per = int(count), int(bytes_per)
-words = []
+count, width, word_bytes = int(count), int(width), int(word_bytes)
+# Rebuild the byte-addressed memory image: every line of the dump is one
+# architectural data word, little-endian, and the RAM behind it is byte
+# addressed on every target.
+image = bytearray()
 for line in open(memh):
     line = line.split("//")[0].strip()
     if not line or line.startswith("@"):
         continue
-    words.append(int(line, 16))
-index = (out_addr - mem_base) // 4
-mask = (1 << (8 * bytes_per)) - 1
-got = [words[index + i] & mask for i in range(count)]
+    value = int(line, 16)
+    for byte in range(word_bytes):
+        image.append((value >> (8 * byte)) & 0xFF)
+offset = out_addr - mem_base
+mask = (1 << (8 * width)) - 1
+got = []
+for i in range(count):
+    base = offset + i * width
+    value = 0
+    for byte in range(width):
+        value |= image[base + byte] << (8 * byte)
+    got.append(value & mask)
 expected = [int(x, 16) & mask for x in open(gold).read().split()]
 if len(expected) < count:
     raise SystemExit("golden file has %d values, expected %d" % (len(expected), count))
@@ -173,7 +185,8 @@ if diff:
     for i, g, e in diff:
         print("golden mismatch at %d: got %x expected %x" % (i, g, e))
     raise SystemExit(1)
-print("PASS golden: %d values of %s match the host reference" % (count, hex(out_addr)))
+print("PASS golden: %d values of %s match the same source built for the host"
+      % (count, hex(out_addr)))
 PYH
   fi
   grep -h "instructions" "$work/base/convert.log" "$work/opt/convert.log" \
@@ -198,7 +211,8 @@ target_setup() {
     TARGET_LINK=(-Wl,--no-relax)
     TARGET_LIBS=()
     TARGET_WORD_BYTES=4
-    TARGET_TESTS=("$ROOT/example/fibonacci.c:fibonacci")
+    TARGET_TESTS=("$ROOT/example/fibonacci.c:fibonacci"
+                  "$ROOT/example/directed.c:directed:directed_out:29:4")
     ;;
   msp430)
     TARGET_ID=msp430
@@ -213,8 +227,7 @@ target_setup() {
     libg=$("$TARGET_CC" -mcpu=msp430 -mhwmult=none -print-libgcc-file-name)
     TARGET_LIBS=("$(dirname "$libg")/libmul_none.a" "$libg")
     TARGET_WORD_BYTES=2
-    TARGET_TESTS=("$ROOT/example/fibonacci_msp.c:entry"
-                  "$ROOT/example/msp430_directed.c:msp_directed:msp_out:18:2")
+    TARGET_TESTS=("$ROOT/example/directed.c:directed:directed_out:29:4")
     ;;
   arm)
     TARGET_ID=arm
@@ -227,8 +240,7 @@ target_setup() {
     TARGET_LINK=()
     TARGET_LIBS=()
     TARGET_WORD_BYTES=4
-    TARGET_TESTS=("$ROOT/example/fibonacci_arm.c:entry"
-                  "$ROOT/example/arm_directed.c:arm_directed:arm_out:24:4")
+    TARGET_TESTS=("$ROOT/example/directed.c:directed:directed_out:29:4")
     ;;
   esac
 }
