@@ -1,0 +1,4 @@
+c2hdl_worker1.key
+.c2hdl-arch-test/
+.c2hdl-test/
+*.vvp
