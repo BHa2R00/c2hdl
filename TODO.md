@@ -38,6 +38,10 @@ example 清单（11 个 .c）：
 - [ ] “rv32mi”是否就是 `rv32im`？（GCC/c2hdl 没有 rv32mi）计划按 `rv32im` 执行。
 - [ ] library-only 例子与交互式例子（helloworld/prime）的回归判定口径：固定入口 + 内存种子 + 与宿主机 golden 比对，还是保留 stdin 交互比对输出字节流 + 最终 RAM？
 - [ ] pqivf 是否纳入本轮回归（只测 6 个内核包装？）。
+      **本轮未纳入**：非 SIM 路径只导出 6 个 `pq_hw_*` 包装，但 `example/pqivf.c`
+      在 `#else` 分支里自己 `typedef unsigned int size_t;` 之后 `#include "string.h"`，
+      与 `tests/drivers/stub/string.h`（本来要声明 memcpy/strlen）的 `size_t` 冲突；
+      要在 c2hdl 上编译需先改 example 或给 pqivf 单独的 include 路径。留到后续决定。
 - [ ] “所有并行化优化”在新目标上是否包含 `--opt1`（需为 arm/msp430/m68k 实现转发 + 死写消除）？按“包含”理解。
 - [ ] “默认使用 axi”是指回归 harness 强制 `--axi`（从而要求三个新目标都实现 AXI），而 c2hdl 默认接口仍为 native？按此理解。
 - [ ] 性能口径：只报 active cycles，还是同时报超状态数/最大超状态长度/opt1 统计/HDL 行数？
@@ -55,10 +59,16 @@ example 清单（11 个 .c）：
 
 ## 4. 步骤 1：rv32i / rv32im 在 example 下的全部 c→hdl 仿真回归
 4.1 转换器
-- [ ] 修复 rv32im `rem/remu`（以及复查 `div/divu/mul/mulh` 的符号性、除零、溢出语义）。
-- [ ] 确认 rv32i、rv32im（-mabi=ilp32）在 `--no-opt/--opt/--opt1/--axi` 四模式下都能生成且无 NOP 警告，`--opt1 --axi` 组合可用。
+- [x] 修复 rv32im `rem/remu`（以及复查 `div/divu/mul/mulh` 的符号性、除零、溢出语义）。
+      已修：`rem/remu` 加入 binary 表；`div/divi/rem/remi` 走 `$signed` 操作数，
+      `divu/remu` 保持无符号。HEAD 复现：`warning: unmapped instruction at 0000064: rem`。
+- [x] 确认 rv32i、rv32im（-mabi=ilp32）在 `--no-opt/--opt/--opt1/--axi` 四模式下都能生成且无 NOP 警告，`--opt1 --axi` 组合可用。
+      8 example x 3 目标（rv32e/rv32i/rv32im）x base/opt/opt1 x native/axi x 固定/随机 ready 全通过。
 4.2 测试基建
-- [ ] 扩展/新增 harness（如 `test-rv32.sh`）：任意 `-t` rv32i/rv32im、per-example 入口、内存种子 golden、可选 `--opt1`/`--axi`、默认跑全部 example。
+- [x] 扩展/新增 harness（如 `test-rv32.sh`）：任意 `-t` rv32i/rv32im、per-example 入口、内存种子 golden、可选 `--opt1`/`--axi`、默认跑全部 example。
+      新增 `tests/regress.sh` + `tests/drivers/*_driver.c`（含 `support_hwstring.c`、
+      `support_softdiv.c`）。rv32e 无 multilib：libgcc 是 rv32i 构建，链接期 ISA 冲突，
+      用链接探针判定后改用源码内建软除法（`__udivsi3/__umodsi3/__divsi3/__modsi3`）。
 - [ ] 为每个 example 固化“入口 + 输入初始化 + 期望值 + 结束条件”：
   - directed（现有 golden 29 值，全档位 + axi + 随机 ready）
   - fibonacci（注意：现在 a0=MEM_BASE 且内存全零，`t->k=0` 是空跑；需用 memh 初始化 counter_t 的 k=16/a=0/b=1 才有意义）
@@ -70,7 +80,18 @@ example 清单（11 个 .c）：
 4.3 执行
 - [ ] rv32i 与 rv32im 各跑：`--no-opt/--opt/--opt1` × 固定/随机 ready × native/`--axi`，比较最终 RAM + golden + 输出，0 条 NOP 警告。
 - [ ] 记录每个 example：指令数、超状态数、最大超状态长度、base/opt/opt1 周期。
-- [ ] 重跑并记录现有 rv32e 控制组结果（不退化）。
+- [x] 重跑并记录现有 rv32e 控制组结果（不退化）：`test-arch.sh rv32`、
+      `test-c2hdl-quicksort.sh`、`test-c2hdl-layout.sh` 全 PASS（quicksort 41317->33189）。
+
+## 4.4 本轮顺带修复的既有缺陷（非计划项）
+- `jr 20(t1)` 形式（`levenshtein` 唯一出现）：旧代码只发 `pc <= 20`，丢了基址寄存器。
+  现在 `jr` 带两个操作数时发 `pc <= $signed(off) + $signed(base)`；`emit_control_instruction`
+  从 body 的 `pc <= <expr>;` 读回目标表达式，不再假定目标是一个裸寄存器。
+  `--opt1` 的寄存器读写分析改为统一扫 body（`ret/jr` 一并覆盖）。
+- `--opt1` 转发正确性：定义是一段“扁平文本”，在拼接点求值。若该定义会被写入、
+  或其文本提到的寄存器在拼接前被改写，就不能再拼接（`forbid` 集合 + 定点迭代）。
+  旧代码会把 `slli a4 a4 2` 之后的 `a4` 再拼进下一条 `$unsigned(a4)`，移位两次；
+  `insertsort` 因此越界读 `0x202c`，`quicksort` 18 处结果不符。
 
 ## 5. 步骤 2.1：arch=arm 完整支持 + 并行化优化 + 回归
 5.1 覆盖与正确性（见 ARCHTODO §4）

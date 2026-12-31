@@ -2920,13 +2920,15 @@ static void translate_instruction(Instruction *item)
         "add", "addi", "addu", "addiu", "and", "andi", "nand", "nandi",
         "or", "ori", "nor", "nori", "xor", "xori", "sll", "slli",
         "sllv", "sllvi", "srl", "srli", "srlv", "srlvi", "sub", "subi",
-        "subu", "subiu", "mul", "muli", "mulu", "div", "divi", "divu", NULL
+        "subu", "subiu", "mul", "muli", "mulu", "div", "divi", "divu",
+        "rem", "remu", NULL
     };
     static const char *const binary_symbols[] = {
         "+", "+", "+", "+", "&", "&", "~&", "~&",
         "|", "|", "~|", "~|", "^", "^", "<<", "<<",
         "<<", "<<", ">>", ">>", ">>", ">>", "-", "-",
-        "-", "-", "*", "*", "*", "/", "/", "/", NULL
+        "-", "-", "*", "*", "*", "/", "/", "/",
+        "%", "%", NULL
     };
     static const char *const br1_names[] = {"beqz", "bnez", "bltz", "bgez", "blez", "bgtz", NULL};
     static const char *const br1_ops[] = {" == 0", " != 0", " < 0", " >= 0", " <= 0", " > 0", NULL};
@@ -2956,9 +2958,16 @@ static void translate_instruction(Instruction *item)
             if (streq(op, binary_names[i])) {
                 int shifts = strncmp(op, "sl", 2) == 0 || strncmp(op, "sr", 2) == 0;
                 int immediate = op[strlen(op) - 1] == 'i';
+                /* Signed division and remainder need signed operands; the
+                 * unsigned variants and the bitwise/arithmetic ops are the
+                 * same bit pattern either way. */
+                int signed_div = streq(op, "div") || streq(op, "divi") ||
+                                 streq(op, "rem") || streq(op, "remi");
                 sb_init(&b);
                 if (shifts)
                     sb_printf(&b, "%s <= $unsigned(%s) %s %s;", a0, a1, binary_symbols[i], a2);
+                else if (signed_div)
+                    sb_printf(&b, "%s <= $signed(%s) %s $signed(%s);", a0, a1, binary_symbols[i], a2);
                 else if (immediate)
                     sb_printf(&b, "%s <= $signed(%s) %s $signed(%s);", a0, a1, binary_symbols[i], a2);
                 else
@@ -3017,8 +3026,17 @@ static void translate_instruction(Instruction *item)
             sb_printf(&b, "pc <= $signed(%s) + $signed(%s); %s <= pc + 4;", of, base, rd);
             item->body = b.s;
         } else if (streq(op, "jr")) {
+            /* `jr 20(t1)` jumps to an offset from a base register; the bare
+             * `jr ra` form is just the register.  Only the former can express
+             * a computed target, so both operands must survive here. */
             item->flags |= INS_CONTROL;
-            simple_body(item, "pc <= %s;", a0, "", "");
+            if (item->argc >= 2) {
+                sb_init(&b);
+                sb_printf(&b, "pc <= $signed(%s) + $signed(%s);", a0, a1);
+                item->body = b.s;
+            } else {
+                simple_body(item, "pc <= %s;", a0, "", "");
+            }
         } else if (streq(op, "ret")) {
             item->flags |= INS_CONTROL;
             simple_body(item, "pc <= ra;", "", "", "");
@@ -4142,12 +4160,31 @@ static void emit_control_instruction(FILE *out, const Instruction *item, int blo
         fprintf(out, ";");
         return;
     }
-    if (streq(item->op, "ret"))
-        emit_dynamic_state(out, "ra", blocking);
-    else if (streq(item->op, "jr"))
-        emit_dynamic_state(out, item->arg[0], blocking);
-    else
+    /* jr and ret both store their target as `pc <= <expression>;`; the
+     * expression may be a sum (`jr 20(t1)`), so read it back rather than
+     * assuming the target is a single register operand. */
+    if (streq(item->op, "ret") || streq(item->op, "jr")) {
+        const char *start = strstr(item->body, "pc <=");
+        const char *stop;
+        char expression[ARG_CAP];
+        size_t length;
+        if (!start)
+            die("internal error: dynamic control has no target assignment");
+        start += strlen("pc <=");
+        while (isspace((unsigned char)*start))
+            ++start;
+        stop = strchr(start, ';');
+        if (!stop)
+            die("internal error: dynamic control target is unterminated");
+        length = (size_t)(stop - start);
+        if (length >= sizeof(expression))
+            die("internal error: dynamic control target is too long");
+        memcpy(expression, start, length);
+        expression[length] = 0;
+        emit_dynamic_state(out, expression, blocking);
+    } else {
         die("internal error: unsupported dynamic control instruction");
+    }
 }
 
 static void emit_pure_instruction(FILE *out, const Config *cfg, const Instruction *item)
@@ -4279,14 +4316,10 @@ static void opt1_instruction_access(const Instruction *item,
             rd = register_index(base);
             if (rd >= 0)
                 *reads |= (uint32_t)1u << rd;
-        } else if (streq(item->op, "ret")) {
-            *reads |= (uint32_t)1u << 0;
-        } else if (streq(item->op, "jr")) {
-            rd = register_index(item->arg[0]);
-            if (rd >= 0)
-                *reads |= (uint32_t)1u << rd;
         } else {
-            *reads = opt1_register_reads(item->body, item->body + strlen(item->body));
+            /* ret, jr and anything else: the target (or predicate) is spelled
+             * out in the body, which handles `jr 20(t1)` as well as `jr ra`. */
+            *reads |= opt1_register_reads(item->body, item->body + strlen(item->body));
         }
         return;
     }
@@ -4387,6 +4420,36 @@ static char *opt1_original_rhs(const char *begin, const char *end)
     return result.s;
 }
 
+/* A definition stores a flattened expression that is evaluated where it is
+ * spliced, not where it was captured: `a5 = ... s0 ...` written at 0x1F4 and
+ * spliced at 0x1FC reads whatever s0 holds at 0x1FC.  Rewriting s0 in between
+ * therefore invalidates that text, so any live definition whose text mentions a
+ * register being overwritten is frozen -- emitted in place, never spliced. */
+static int opt1_forbid_mentions(int active[REG_COUNT], const Opt1Atom *atoms,
+                                uint32_t written, char *forbid)
+{
+    int frozen = 0;
+    int reg;
+    if (!written)
+        return 0;
+    for (reg = 0; reg < REG_COUNT; ++reg) {
+        int atom = active[reg];
+        uint32_t mentions;
+        if (atom < 0 || forbid[atom] || !atoms[atom].rhs)
+            continue;
+        mentions = opt1_register_reads(atoms[atom].rhs,
+                                       atoms[atom].rhs + strlen(atoms[atom].rhs));
+        /* The definition's own register is allowed: the text is read before
+         * the write lands, which is what the original instruction sequence
+         * did.  Any other rewritten register is not. */
+        if (mentions & written & ~((uint32_t)1u << atoms[atom].rd)) {
+            forbid[atom] = 1;
+            frozen = 1;
+        }
+    }
+    return frozen;
+}
+
 static void opt1_escape_definitions(int active[REG_COUNT], Opt1Atom *atoms)
 {
     int reg;
@@ -4397,8 +4460,18 @@ static void opt1_escape_definitions(int active[REG_COUNT], Opt1Atom *atoms)
     }
 }
 
+/* Replace each register token with the text of its defining expression.  The
+ * splice is only allowed when the definition is not being written as well
+ * (`forbid`), because that text would then read the value its own write just
+ * produced and apply the expression a second time: `a4 = $unsigned(a4) << 2`
+ * spliced into a later `$unsigned(a4)` shifts twice.
+ *
+ * When the definition cannot be spliced the consumer still reads it textually,
+ * so *unconsumed* records every such register and the caller keeps the write
+ * that produces it. */
 static char *opt1_substitute(const char *begin, const char *end,
                              int active[REG_COUNT], Opt1Atom *atoms,
+                             const char *forbid, uint32_t *unconsumed,
                              unsigned long *forwarded, int *ok)
 {
     StrBuf result;
@@ -4406,6 +4479,7 @@ static char *opt1_substitute(const char *begin, const char *end,
     sb_init(&result);
     *forwarded = 0;
     *ok = 1;
+    *unconsumed = 0;
     while (p < end) {
         const char *start;
         size_t length;
@@ -4424,7 +4498,12 @@ static char *opt1_substitute(const char *begin, const char *end,
         }
         token[length] = '\0';
         reg = register_index(token);
-        if (reg >= 0 && active[reg] >= 0) {
+        /* A definition that is going to be written must not also be spliced
+         * into its consumers: `a4 = $unsigned(a4) << 2` writes a4, so a later
+         * splice of that same text reads the already-shifted a4 and shifts it
+         * again.  `forbid` records the definitions already known to be
+         * emitted; the two sides are resolved by a fixed point in the caller. */
+        if (reg >= 0 && active[reg] >= 0 && !forbid[active[reg]]) {
             /* A sized cast preserves the architectural truncation that used to
              * happen when the intermediate RHS was assigned to its register. */
             sb_printf(&result, "(%d'(", msb + 1);
@@ -4432,6 +4511,11 @@ static char *opt1_substitute(const char *begin, const char *end,
             sb_printf(&result, "))");
             ++*forwarded;
         } else {
+            /* The token names a live definition but could not be spliced, so
+             * that definition has to stay written; the expression that would
+             * have carried its value is not emitted. */
+            if (reg >= 0 && active[reg] >= 0)
+                *unconsumed |= (uint32_t)1u << reg;
             sb_printf(&result, "%.*s", (int)(p - start), start);
         }
     }
@@ -4455,10 +4539,27 @@ static void emit_opt1_pure_group(FILE *out, const Config *cfg,
     uint32_t exact = UINT32_MAX;
     unsigned long forwarded_before = opt1_forwarded;
     unsigned long eliminated_before = opt1_eliminated;
+    char *forbid = xcalloc(count, sizeof(*forbid));
     size_t i;
     int reg;
+    int changed;
+    /* Substitution and emission decide each other:
+     *   - a definition whose write is kept cannot be spliced (the splice would
+     *     read the register the write just produced and apply the expression a
+     *     second time),
+     *   - a splice that is withdrawn turns the consumer's textual register read
+     *     back into a real use, which keeps the definition's write.
+     * Both sets only grow, so repeating the pass reaches a fixed point. */
+    do {
     for (reg = 0; reg < REG_COUNT; ++reg)
         active[reg] = -1;
+    for (i = 0; i < count; ++i) {
+        free(atoms[i].rhs);
+        memset(&atoms[i], 0, sizeof(atoms[i]));
+    }
+    exact = UINT32_MAX;
+    opt1_forwarded = forwarded_before;
+    opt1_eliminated = eliminated_before;
     for (i = 0; i < count; ++i) {
         const Instruction *item = &ins[first + i];
         const char *rhs_begin;
@@ -4469,8 +4570,9 @@ static void emit_opt1_pure_group(FILE *out, const Config *cfg,
             opt1_simple_assignment(item, &rd, &rhs_begin, &rhs_end)) {
             unsigned long forwarded;
             int ok;
+            uint32_t unconsumed = 0;
             char *rhs = opt1_substitute(rhs_begin, rhs_end, active, atoms,
-                                        &forwarded, &ok);
+                                        forbid, &unconsumed, &forwarded, &ok);
             if (!ok) {
                 opt1_escape_definitions(active, atoms);
                 rhs = opt1_original_rhs(rhs_begin, rhs_end);
@@ -4479,11 +4581,17 @@ static void emit_opt1_pure_group(FILE *out, const Config *cfg,
             }
             atoms[i].rhs = rhs;
             atoms[i].rd = rd;
+            /* A register the expression declined to forward is still read
+             * textually, so the write that produces it cannot be elided.  */
+            for (reg = 0; reg < REG_COUNT; ++reg)
+                if ((unconsumed & ((uint32_t)1u << reg)) && active[reg] >= 0)
+                    atoms[active[reg]].emit = 1;
             atoms[i].simple = 1;
             atoms[i].emit = 0;
             /* Overwriting a register kills its older definition.  The older
              * atom remains elided unless it escaped through an unsupported use. */
             active[rd] = i;
+            (void)opt1_forbid_mentions(active, atoms, (uint32_t)1u << rd, forbid);
         } else {
             uint32_t reads;
             uint32_t writes;
@@ -4498,6 +4606,7 @@ static void emit_opt1_pure_group(FILE *out, const Config *cfg,
                 if ((reads | writes) & bit)
                     active[reg] = -1;
             }
+            (void)opt1_forbid_mentions(active, atoms, writes, forbid);
         }
     }
     for (reg = 0; reg < REG_COUNT; ++reg) {
@@ -4505,6 +4614,15 @@ static void emit_opt1_pure_group(FILE *out, const Config *cfg,
             ((opt1_live_out[last - 1] | opt1_probe_mask) & ((uint32_t)1u << reg)))
             atoms[active[reg]].emit = 1;
     }
+    changed = 0;
+    for (i = 0; i < count; ++i) {
+        if (atoms[i].simple && atoms[i].emit && !forbid[i]) {
+            forbid[i] = 1;
+            changed = 1;
+        }
+    }
+    } while (changed);
+    free(forbid);
     for (i = 0; i < count; ++i) {
         if (atoms[i].simple && !atoms[i].emit) {
             exact &= ~((uint32_t)1u << atoms[i].rd);

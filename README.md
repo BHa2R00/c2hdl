@@ -284,6 +284,53 @@ reference taken from identical C.
 ARM `int` is 16 bits, and a hardcoded `typedef int int32_t` would have silently
 made portable C miscompile there.
 
+#### Per-example regression (`tests/regress.sh`)
+
+`test-arch.sh` drives one portable program (`example/directed.c`) across
+targets. `tests/regress.sh` is the complementary harness: it rebuilds each real
+example with a deterministic driver and compares the hardware against a host
+build of the same driver.
+
+<pre>
+bash tests/regress.sh rv32e                 # one target, all examples, all variants
+bash tests/regress.sh rv32i
+VARIANTS="base opt1" bash tests/regress.sh rv32im
+AXI=0 RANDOM=0 EXAMPLES="quicksort" bash tests/regress.sh rv32i
+</pre>
+
+Each example has a driver in `tests/drivers/&lt;example&gt;_driver.c`. The driver
+includes the example source unchanged, fills the globals the algorithm reads
+with a fixed pattern, calls the algorithm, and writes the results to `hw_out`
+and to the data window. Because the driver is also compiled for the host
+(`-DHW_HOST_MAIN`), the expected values come from the same C rather than from a
+hand-copied table, and they hold for any target and word size.
+
+For each example the script compiles the device image, disassembles it, and
+converts it with each of `--no-opt` / `--opt` / `--opt1` (base, opt, opt1);
+every variant is then simulated with fixed `ready`, with random `ready`
+backpressure (`-DRANDOM_READY`), and — unless `AXI=0` — through the AXI4-Lite
+interface (`--axi`). It fails on an unmapped-instruction warning, a failed
+simulation assertion, a mismatch against the host reference, or a difference in
+final RAM between variants. The AXI and random-ready runs are checked but not
+printed; the reported line is the instruction count, the superstate statistics
+and the cycle counts for the plain runs.
+
+The default example list is `binarysearch fibonacci insertsort jal_symbol
+levenshtein prime quicksort tea`.  `helloworld` is interactive (it polls the
+tty), and `pqivf` needs a change to its own include handling before it can be
+compiled here (see `TODO.md`); neither is in the default list.  `prime` is:
+its driver calls only `primep`, not the interactive loop.
+
+Two toolchain details:
+
+- `rv32e` has no multilib, so `riscv32-unknown-elf`'s `libgcc.a` is an rv32i
+  build and the linker rejects the mismatched ISA string. The harness links a
+  one-line division probe to find out, and falls back to the in-tree
+  `tests/drivers/support_softdiv.c`.
+- `example/levenshtein.c` uses `jr 20(t1)`, a computed jump the converter used
+  to emit as `pc <= 20`, dropping the base register. `jr` with an offset now
+  lowers to `pc <= $signed(off) + $signed(base)`.
+
 ### C-only quicksort semantic regression
 
 #### Local AI / developer runbook

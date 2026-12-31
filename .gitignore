@@ -2,3 +2,6 @@ c2hdl_worker1.key
 .c2hdl-arch-test/
 .c2hdl-test/
 *.vvp
+.c2hdl-regress/
+.c2hdl-layout-test/
+.c2hdl-quicksort-test/
