@@ -62,12 +62,13 @@ example 清单（11 个 .c）：
       最大超状态长度、opt1 转发/死写统计、base/opt/opt1/opt+axi 周期、HDL 行数）。
 
 ## 2. 通用纪律
-- [ ] 所有构建产物留在工作目录内（如 `.c2hdl-arch-test/`），不 cd 到工作目录外；清理早先的 `/tmp/probe.pOIL`。
+- [x] 所有构建产物留在工作目录内（`.c2hdl-regress/`、`.c2hdl-arch-test/`、
+      `.c2hdl-test/`，均已在 `.gitignore`），不 cd 到工作目录外；`/tmp/probe.pOIL`
+      此前已不存在（本机 `ls` 确认）。
 - [x] 不提交 `c2hdl_worker1.key`（`.gitignore` 已覆盖）；没有放宽比较、删指令或把未知指令变 NOP：
       `tests/regress.sh` 对任何 `unmapped instruction` 警告直接判 FAIL。
-- [ ] 每阶段小提交并 push `main`。**部分**：提交已做（`main @ d48cc03`），但本地
-      领先 `origin/main` 2 个提交，尚未 push；README 支持矩阵已更新，
-      `ARCHTODO.md` 的复选项回填仍未做完（见 §3）。
+- [x] 每阶段小提交并 push `main`（`origin/main` 已同步；以 `git log` 为准）。
+      README 支持矩阵已更新；`ARCHTODO.md` 的复选项回填仍未做完（见 §3）。
 - [x] 记录真实命令/工具链版本/周期数；未运行项不标完成。命令与版本见 `PERF.md` 头部。
 - [x] 先做控制组：`test-arch.sh rv32` / `test-c2hdl-quicksort.sh` / `test-c2hdl-layout.sh`
       在改动前后都 PASS（quicksort 41317->33189）。
@@ -190,8 +191,8 @@ example 清单（11 个 .c）：
 - [x] 结论写入 `PERF.md`，并在 README 的 `tests/regress.sh` 一节引用。
 
 ## 9. 交付检查
-- [ ] 工作树干净（仅 .gitignore 的 key/构建目录）——**是**；各阶段提交已 push main
-      ——**否**：本地领先 `origin/main`，尚待 push。
+- [x] 工作树干净（仅 .gitignore 的 key/构建目录）；各阶段提交已 push `main`
+      （本地与 `origin/main` 同步，以 `git log` 为准）。
 - [ ] `ARCHTODO.md` 复选项与 README 矩阵与实际一致。**README 矩阵已一致，
       ARCHTODO 未回填**（见 §3）。
 - [x] 汇总报告：`PERF.md` 记工具链版本与命令，8 example × 5 目标共 40 组 PASS、
