@@ -130,8 +130,19 @@ example 清单（11 个 .c）：
 
 ## 5. 步骤 2.1：arch=arm 完整支持 + 并行化优化 + 回归
 5.1 覆盖与正确性（见 ARCHTODO §4）
-- [ ] 用正确入口重新编译全部 example，产出 ARM 指令覆盖清单，逐个补齐或明确报错。
-- [ ] 复核语义：NZCV 边界、`s` 后缀、谓词、移位操作数、`pc+8`、pre/post-index+writeback、`stm/ldm/push/pop`、`bl/bx`；`umull/smull` 等若出现则实现，否则显式拒绝。
+- [x] 用正确入口重新编译全部 example，产出 ARM 指令覆盖清单，逐个补齐或明确报错。
+      清单由 `test-arch.sh` 的 `arm_coverage` 自动产出并校验：8 个 driver 的
+      ARM 镜像共 **74 个不同助记符 / 843 条指令 / 17 个 `.word` 字面量**，
+      全部能被 `arm_is_base()` 显式解码（剥掉条件后缀和 `s` 后缀后），
+      无 Thumb、无 VFP/NEON/ARMv5+，每条指令严格 4 字节
+      （唯一的跨步空隙是 `.text` 内的字面量池，逐槽核对为 `.word`）。
+      未建模的助记符**显式报错并退出 1**：已实测 `umull`/`smull`/`vadd.f32`/`blx`
+      都报 `mnemonic not modelled by the ARMv4T backend`，不是 NOP。
+- [x] 复核语义：NZCV 边界、`s` 后缀、谓词、移位操作数、`pc+8`、
+      pre/post-index+writeback、`stm/ldm/push/pop`、`bl/bx`。8 个 example 的
+      宿主机 golden 在 rv32/msp430/arm 三目标全部匹配（`bash test-arch.sh all`），
+      这是覆盖这些语义的实测依据。`umull/smull` 在这 8 个镜像里**不出现**；
+      出现时由 `arm_decode_opcode` 显式拒绝（见上一项实测）。
 5.2 优化（任务要求的“相应所有并行化优化”）
 - [ ] 让 ARM 走与 RV32 相同的稠密 `mealy_state` 超状态调度。**未做**：arm 仍是
       flat `pc` + `msp_step`，只有纯寄存器直线段合并（`--opt` 已做，commit `11f436f`
@@ -145,8 +156,9 @@ example 清单（11 个 .c）：
 5.3 驱动与回归
 - [x] `c2hdl.sh`：`-arch arm` 走 C 路线、`-objcopy` 覆盖、`-mabi` 拒绝、`arm.ld`；
       README 矩阵已更新，`--opt1` 仍标 rejected（与实际一致）。
-- [ ] `test-arch.sh arm`：**部分**。它跑 `example/directed.c` + 宿主机 golden（29 值），
-      但还没把 8 个 driver 口径接进 `test-arch.sh`；那部分由 `tests/regress.sh arm` 覆盖。
+- [x] `test-arch.sh arm`：已跑 `example/directed.c` + 宿主机 golden（29 值），
+      并把 8 个 driver 口径接进 `test-arch.sh`（委派 `tests/regress.sh arm`），
+      再加 ARM 覆盖清单校验。✅ commit `c337f22`
 - [ ] ARM 定向测试（ARCHTODO §8.3）。**未做**。
 
 ## 6. 步骤 2.2：arch=m68k（68020 整数、大端）完整支持 + 并行化优化 + 回归
@@ -177,8 +189,8 @@ example 清单（11 个 .c）：
 - [ ] 从 flat pc + `msp_step` 升级到稠密 `mealy_state` 超状态调度。**未做**。
 - [x] 实现 `--axi`（16 位数据路径 + byte lane/WSTRB + 反压）：commit `11adace`，已进回归。
 - [ ] MSP430 的 `--opt1`。**未做**，仍然显式拒绝（rc 2），回归记 `opt1=unsupported`。
-- [ ] `test-arch.sh msp430`：**部分**。`directed.c` + 宿主机 golden 已跑；8 个 driver
-      口径由 `tests/regress.sh msp430` 覆盖。
+- [x] `test-arch.sh msp430`：`directed.c` + 宿主机 golden 已跑，8 个 driver 口径
+      已接进 `test-arch.sh`（委派 `tests/regress.sh msp430`）。✅ commit `c337f22`
 - [ ] MSP430 定向测试（ARCHTODO §8.2）。**未做**。
 
 ## 8. 步骤 2.4：rv32 / arm / m68k / msp430 横向性能对比
