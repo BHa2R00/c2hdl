@@ -1034,15 +1034,22 @@ static void msp_operand_expr(const Instruction *item, const MspOperand *op,
  *
  * The carry sum is widened to 17 bits before comparing: a plain 16-bit add
  * truncates and would make C permanently zero. */
-/* Logical group: N and Z describe the result, V is cleared, C is unchanged. */
+/* Logical group: N and Z describe the result, V is cleared.  Unlike every
+ * other architecture, MSP430 sets C from the logical result: C = 1 when the
+ * result is not zero, C = 0 when it is.  GCC relies on this to build a sign
+ * mask, e.g. "bit #0x8000, r13; subc r14, r14; inv r14" (TEST the sign bit,
+ * carry = negative, then turn the carry into 0xffff).  Leaving C untouched
+ * here made that sequence extend with zeros instead of ones. */
 static void msp_flag_logical(StrBuf *b, const char *result, int byte_form)
 {
     if (byte_form) {
         sb_printf(b, "sr_n <= %s[7]; ", result);
         sb_printf(b, "sr_z <= (%s[7:0] == 8'd0); ", result);
+        sb_printf(b, "sr_c <= (%s[7:0] != 8'd0); ", result);
     } else {
         sb_printf(b, "sr_n <= %s[15]; ", result);
         sb_printf(b, "sr_z <= (%s == 16'd0); ", result);
+        sb_printf(b, "sr_c <= (%s != 16'd0); ", result);
     }
     sb_printf(b, "sr_v <= 1'b0; ");
 }
@@ -1050,18 +1057,25 @@ static void msp_flag_logical(StrBuf *b, const char *result, int byte_form)
 static void msp_flag_body_width(StrBuf *b, const char *result, const char *left,
                                 const char *right, const char *right_byte,
                                 const char *right_sign,
-                                int subtraction, int byte_form)
+                                int subtraction, int byte_form,
+                                const char *carry_in)
 {
     int msb = byte_form ? 7 : 15;
+    /* All four adder forms are one formula: add the (possibly inverted)
+     * source to the destination with a carry-in.  SUB/CMP use carry-in 1,
+     * SUBC/ADDC use the live carry.  The carry-out is the adder's bit 16 (bit
+     * 8 for the byte form) rather than an unsigned compare, which could not
+     * express SUBC's extra borrow. */
+    const char *cin = carry_in ? carry_in : (subtraction ? "1'b1" : "1'b0");
     if (byte_form) {
         sb_printf(b, "sr_n <= %s[7]; ", result);
         sb_printf(b, "sr_z <= (%s[7:0] == 8'd0); ", result);
         if (subtraction)
-            sb_printf(b, "sr_c <= ($unsigned(%s[7:0]) >= $unsigned(%s)); ",
-                      left, right_byte);
+            sb_printf(b, "sr_c <= ({1'b0,%s[7:0]} + {1'b0,~%s} + %s) > 9'h0ff; ",
+                      left, right_byte, cin);
         else
-            sb_printf(b, "sr_c <= ({1'b0,%s[7:0]} + {1'b0,%s}) > 9'h0ff; ",
-                      left, right_byte);
+            sb_printf(b, "sr_c <= ({1'b0,%s[7:0]} + {1'b0,%s} + %s) > 9'h0ff; ",
+                      left, right_byte, cin);
         sb_printf(b, "sr_v <= (%s[7] != %s) && (%s[7] != %s[7]); ",
                   left, right_sign, left, result);
         return;
@@ -1069,10 +1083,11 @@ static void msp_flag_body_width(StrBuf *b, const char *result, const char *left,
     sb_printf(b, "sr_n <= %s[15]; ", result);
     sb_printf(b, "sr_z <= (%s == 16'd0); ", result);
     if (subtraction)
-        sb_printf(b, "sr_c <= ($unsigned(%s) >= $unsigned(%s)); ", left, right);
+        sb_printf(b, "sr_c <= ({1'b0, %s} + {1'b0, ~%s} + %s) > 17'h0ffff; ",
+                  left, right, cin);
     else
-        sb_printf(b, "sr_c <= ({1'b0, %s} + {1'b0, %s}) > 17'h0ffff; ",
-                  left, right);
+        sb_printf(b, "sr_c <= ({1'b0, %s} + {1'b0, %s} + %s) > 17'h0ffff; ",
+                  left, right, cin);
     sb_printf(b, "sr_v <= (%s[%d] != %s) && (%s[%d] != %s[%d]); ",
               left, msb, right_sign, left, msb, result, msb);
 }
@@ -1307,10 +1322,14 @@ static void translate_msp430(Instruction *item)
             sb_printf(&b, "%s <= {8'd0, msp_tmp[7:0]}; ", dst->text);
         else
             sb_printf(&b, "%s <= msp_tmp; ", dst->text);
+        /* INV is "xor #0xffff, dst", and the logical group writes all four
+         * flags: N, Z, V = 0 and C = (result != 0). */
         if (byte_form)
-            sb_printf(&b, "sr_n <= msp_tmp[7]; sr_z <= (msp_tmp[7:0] == 8'd0);");
+            sb_printf(&b, "sr_n <= msp_tmp[7]; sr_z <= (msp_tmp[7:0] == 8'd0); "
+                          "sr_c <= (msp_tmp[7:0] != 8'd0); sr_v <= 1'b0;");
         else
-            sb_printf(&b, "sr_n <= msp_tmp[15]; sr_z <= (msp_tmp == 16'd0);");
+            sb_printf(&b, "sr_n <= msp_tmp[15]; sr_z <= (msp_tmp == 16'd0); "
+                          "sr_c <= (msp_tmp != 16'd0); sr_v <= 1'b0;");
         msp_mark_internal("msp_tmp");
         item->body = b.s;
         return;
@@ -1503,7 +1522,13 @@ static void translate_msp430(Instruction *item)
             sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
                       item->mem_of, item->mem_base, byte_form ? 1 : 2);
             sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
-            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; msp_step <= 2'd1; end");
+            /* The source's @Rn+ post-increment completes with this read, not
+             * with the unrelated store half, so it must run inside the ready
+             * branch that consumes the read. */
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; ");
+            if (item->mem_after[0])
+                sb_printf(&b, "%s ", item->mem_after);
+            sb_printf(&b, "msp_step <= 2'd1; end");
             item->body = b.s;
             mark_register("msp_ld");
             return;
@@ -1551,8 +1576,20 @@ static void translate_msp430(Instruction *item)
         return;
     }
     if (streq(op, "call")) {
-        if (!src || src->kind != MSP_OPERAND_IMMEDIATE || !src->has_value)
-            msp_unsupported(item, "call needs a numeric absolute target");
+        /* call #imm is direct; call Rn pushes the fallthrough and jumps
+         * through the register.  Both push first, so the return address is in
+         * memory before pc moves. */
+        int indirect = src && src->kind == MSP_OPERAND_REGISTER;
+        char call_target[ARG_CAP];
+        if (!indirect &&
+            (!src || src->kind != MSP_OPERAND_IMMEDIATE || !src->has_value))
+            msp_unsupported(item, "call needs a numeric or register target");
+        if (indirect) {
+            copy_string(call_target, ARG_CAP, src->text);
+            mark_register(src->text);
+        } else {
+            copy_string(call_target, ARG_CAP, src->text + 1);
+        }
         item->flags |= INS_CONTROL | INS_LINK | INS_MEMORY;
         item->mem_load = 0;
         item->mem_write = 1;
@@ -1570,8 +1607,12 @@ static void translate_msp430(Instruction *item)
                   msp_stack_register(), msp_stack_register(), msp_stack_register(),
                   item->length ? (int)item->length : sentinel_step());
         sb_printf(&b, "pc <= pc; end else if(valid && !ready) begin pc <= pc; end ");
-        sb_printf(&b, "else if(valid && ready) begin valid <= 0; pc <= %s; end",
-                  target_literal(item, src->text + 1, literal_buf));
+        if (indirect)
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; pc <= %s; end",
+                      call_target);
+        else
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; pc <= %s; end",
+                      target_literal(item, call_target, literal_buf));
         item->body = b.s;
         return;
     }
@@ -1591,6 +1632,7 @@ static void translate_msp430(Instruction *item)
         StrBuf effect;
         int has_effect = 0;
         int fused_load = 0;
+        const char *carry = (streq(op, "subc") || streq(op, "addc")) ? "sr_c" : NULL;
         sb_init(&srcbuf);
         sb_init(&src_sign);
         sb_init(&srcbyte);
@@ -1621,8 +1663,9 @@ static void translate_msp430(Instruction *item)
                 sb_printf(&srcbyte, "8'h%02X", (unsigned)(value & 0xFF));
             }
         }
-        if (fused_load && dst && msp_operand_is_memory(dst) &&
-            !streq(op, "cmp")) {
+        if (fused_load && dst && msp_operand_is_memory(dst)) {
+            /* cmp with both operands in memory reads each and only keeps the
+             * flags: the difference is discarded, so there is no store half. */
             /* Both the source and the destination are in memory.  That needs
              * two reads and a write: the head reads the source, substep 1 reads
              * the destination and computes, substep 2 writes the result back.
@@ -1631,14 +1674,17 @@ static void translate_msp430(Instruction *item)
             char dbase[ARG_CAP];
             msp_effective_address(dst, dof, dbase);
             sb_init(&result);
-            if (streq(op, "add"))
+            if (streq(op, "cmp"))
+                sb_printf(&result, "(msp_sum - %s)", srcbuf.s);
+            else if (streq(op, "add"))
                 sb_printf(&result, "(msp_sum + %s)", srcbuf.s);
             else if (streq(op, "addc"))
                 sb_printf(&result, "(msp_sum + %s + sr_c)", srcbuf.s);
             else if (streq(op, "sub"))
                 sb_printf(&result, "(msp_sum - %s)", srcbuf.s);
             else if (streq(op, "subc"))
-                sb_printf(&result, "(msp_sum - %s - sr_c)", srcbuf.s);
+                /* SUBC adds ~src + C: one borrow more than SUB. */
+                sb_printf(&result, "(msp_sum - %s - 16'd1 + sr_c)", srcbuf.s);
             else
                 msp_unsupported(item, "two-memory form of this operation");
             /* Head: read the source.  The @Rn+ increment of the source is the
@@ -1663,14 +1709,14 @@ static void translate_msp430(Instruction *item)
                 else
                     msp_flag_body_width(&eff, "msp_tmp", "msp_sum", srcbuf.s,
                                         srcbyte.s, src_sign.s, subtraction,
-                                        byte_form);
+                                        byte_form, carry);
                 msp_add_substep(item, 0, byte_form ? 1 : 2, dof, dbase, "msp_sum",
                                 "", eff.s);
                 free(eff.s);
             }
             /* Substep 2: write the result back, with the destination's @Rn+
-             * increment as its side effect. */
-            {
+             * increment as its side effect.  cmp has no result to store. */
+            if (!streq(op, "cmp")) {
                 StrBuf eff;
                 sb_init(&eff);
                 if (dst->kind == MSP_OPERAND_INDIRECT_AUTO)
@@ -1708,7 +1754,7 @@ static void translate_msp430(Instruction *item)
             if (byte_form)
                 sb_printf(&b, "msp_tmp = {8'd0, msp_tmp[7:0]}; ");
             msp_flag_body_width(&b, "msp_tmp", "msp_ld", srcbuf.s, srcbyte.s,
-                                src_sign.s, 1, byte_form);
+                                src_sign.s, 1, byte_form, NULL);
             sb_printf(&b, "pc <= 'h%X; end",
                       item->length ? item->pc + item->length : item->pc);
             item->body = b.s;
@@ -1737,7 +1783,15 @@ static void translate_msp430(Instruction *item)
             else if (streq(op, "sub"))
                 sb_printf(&result, "(msp_ld - %s)", srcbuf.s);
             else if (streq(op, "subc"))
-                sb_printf(&result, "(msp_ld - %s - sr_c)", srcbuf.s);
+                sb_printf(&result, "(msp_ld - %s - 16'd1 + sr_c)", srcbuf.s);
+            else if (streq(op, "and"))
+                sb_printf(&result, "(msp_ld & %s)", srcbuf.s);
+            else if (streq(op, "bis"))
+                sb_printf(&result, "(msp_ld | %s)", srcbuf.s);
+            else if (streq(op, "bic"))
+                sb_printf(&result, "(msp_ld & ~%s)", srcbuf.s);
+            else if (streq(op, "xor"))
+                sb_printf(&result, "(msp_ld ^ %s)", srcbuf.s);
             else
                 msp_unsupported(item, "memory-destination form of this operation");
             msp_add_writeback(item, of, base, byte_form);
@@ -1755,7 +1809,7 @@ static void translate_msp430(Instruction *item)
                 msp_flag_logical(&b, "msp_tmp", byte_form);
             else
                 msp_flag_body_width(&b, "msp_tmp", "msp_ld", srcbuf.s, srcbyte.s,
-                                    src_sign.s, subtraction, byte_form);
+                                    src_sign.s, subtraction, byte_form, carry);
             sb_printf(&b, "msp_step <= 2'd1; end");
             item->body = b.s;
             free(srcbuf.s);
@@ -1773,7 +1827,8 @@ static void translate_msp430(Instruction *item)
         if (streq(op, "cmp") || streq(op, "sub"))
             sb_printf(&result, "(%s - %s)", dstbuf.s, srcbuf.s);
         else if (streq(op, "subc"))
-            sb_printf(&result, "(%s - %s - sr_c)", dstbuf.s, srcbuf.s);
+            /* SUBC adds ~src + C: one borrow more than SUB. */
+            sb_printf(&result, "(%s - %s - 16'd1 + sr_c)", dstbuf.s, srcbuf.s);
         else if (streq(op, "add"))
             sb_printf(&result, "(%s + %s)", dstbuf.s, srcbuf.s);
         else if (streq(op, "addc"))
@@ -1809,7 +1864,7 @@ static void translate_msp430(Instruction *item)
             msp_flag_logical(&b, "msp_tmp", byte_form);
         else if (subtraction || streq(op, "add"))
             msp_flag_body_width(&b, "msp_tmp", dstbuf.s, srcbuf.s, srcbyte.s,
-                                src_sign.s, subtraction, byte_form);
+                                src_sign.s, subtraction, byte_form, carry);
         if (fused_load) {
             if (has_effect)
                 sb_printf(&b, "%s", effect.s);
@@ -4722,8 +4777,20 @@ static void emit_optimized_group(FILE *out, const Config *cfg, size_t first, siz
     fprintf(out, "    end\nend\n");
 }
 
-/* MSP430 optimized grouping: a pair of microsteps is one group, otherwise merge
- * a straight-line run of pure non-control instructions. */
+/* ARM can only share a state when the instruction is an unconditional
+ * straight-line register assignment.  A predicated instruction has to own its
+ * own state, and it must also break the run: the testbench's asm table is
+ * keyed by group leader, so a state the baseline fallback would emit inside a
+ * larger group would have no entry and the asm_known assertion would fire. */
+static int shares_state(const Instruction *item)
+{
+    if (target_is_arm() && !item->arm_mergeable)
+        return 0;
+    return 1;
+}
+
+/* MSP430/ARM optimized grouping: a pair of microsteps is one group, otherwise
+ * merge a straight-line run of pure non-control instructions. */
 static size_t msp_next_group(size_t first)
 {
     size_t i = first;
@@ -4740,9 +4807,12 @@ static size_t msp_next_group(size_t first)
      * cycle with anything else.  Control flow likewise ends a run. */
     if (ins[i].flags & (INS_MEMORY | INS_CONTROL))
         return i + 1;
+    if (!shares_state(&ins[i]))
+        return i + 1;
     ++i;
     while (i < ins_count && !ins[i].is_second_step && !ins[i].leader &&
-           !(ins[i].flags & (INS_MEMORY | INS_CONTROL)))
+           !(ins[i].flags & (INS_MEMORY | INS_CONTROL)) &&
+           shares_state(&ins[i]))
         ++i;
     return i;
 }

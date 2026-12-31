@@ -7,7 +7,10 @@
 
 unsigned int isqrt(unsigned int value) {
     unsigned int res = 0;
-    unsigned int bit = 1U << 30; 
+    /* The running bit starts above any 32-bit value, so its type has to be
+     * wider than a 16-bit unsigned int: "1U << 30" is undefined (and folds
+     * to 0) on MSP430, where isqrt returned 0 for every input. */
+    unsigned long bit = 1UL << 30;
     while (bit > value) {
         bit >>= 2;
     }
