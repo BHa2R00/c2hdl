@@ -1760,9 +1760,10 @@ static void translate_msp430(Instruction *item)
             free(result.s);
             return;
         }
-        if (dst && msp_operand_is_memory(dst) && streq(op, "cmp") &&
+        if (dst && msp_operand_is_memory(dst) &&
+            (streq(op, "cmp") || streq(op, "bit")) &&
             (src->kind == MSP_OPERAND_REGISTER || src->kind == MSP_OPERAND_IMMEDIATE)) {
-            /* cmp only reads the memory destination: the difference is
+            /* cmp and bit only read the memory destination: the result is
              * discarded, so there is no store half to pair with. */
             char of[ARG_CAP];
             char base[ARG_CAP];
@@ -1772,12 +1773,15 @@ static void translate_msp430(Instruction *item)
             sb_printf(&b, "if(!valid) begin addr = $signed(%s) + $signed(%s); valid <= 1; write <= 0; size <= %d; pc <= pc; end ",
                       item->mem_of, item->mem_base, byte_form ? 1 : 2);
             sb_printf(&b, "else if(valid && !ready) begin pc <= pc; end ");
-            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; msp_tmp = (msp_ld - %s); ",
-                      srcbuf.s);
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_ld = rdata_w; msp_tmp = (msp_ld %s %s); ",
+                      streq(op, "bit") ? "&" : "-", srcbuf.s);
             if (byte_form)
                 sb_printf(&b, "msp_tmp = {8'd0, msp_tmp[7:0]}; ");
-            msp_flag_body_width(&b, "msp_tmp", "msp_ld", srcbuf.s, srcbyte.s,
-                                src_sign.s, 1, byte_form, NULL);
+            if (streq(op, "bit"))
+                msp_flag_logical(&b, "msp_tmp", byte_form);
+            else
+                msp_flag_body_width(&b, "msp_tmp", "msp_ld", srcbuf.s,
+                                    srcbyte.s, src_sign.s, 1, byte_form, NULL);
             sb_printf(&b, "pc <= 'h%X; end",
                       item->length ? item->pc + item->length : item->pc);
             item->body = b.s;
@@ -3331,6 +3335,18 @@ static void read_assembly(const Config *cfg)
      * multi-transfer ARM instructions expand into substeps here. */
     if (target_is_msp430() || target_is_arm()) {
         size_t i;
+        /* The last instruction has no successor address to learn its length
+         * from, and a multi-microstep body bakes its fallthrough address into
+         * the generated text here.  Resolve it up front instead of in the
+         * post-pass, or the last instruction falls through to address 0. */
+        for (i = 0; i < ins_count; ++i) {
+            if (ins[i].is_second_step || !ins[i].op[0])
+                continue;
+            if (!ins[i].length)
+                ins[i].length = (uint32_t)sentinel_step();
+            if (!ins[i].next_pc)
+                ins[i].next_pc = ins[i].pc + ins[i].length;
+        }
         for (i = 0; i < ins_count; ++i) {
             if (ins[i].is_second_step || ins[i].op[0] == '\0')
                 continue; /* literal pool entry: data, not an instruction */
@@ -4147,9 +4163,12 @@ static void emit_baseline_group(FILE *out, const Config *cfg, size_t first, size
                 if (step != i && !ins[step].is_second_step)
                     break;
                 fprintf(out, "  %d: begin ", (int)(step - i));
-                if (step == i)
-                    /* The head holds pc: the substeps own the advance. */
-                    fprintf(out, "%s <= %s; ", cfg->pc, cfg->pc);
+                /* Every microstep holds pc by default: the outer fallthrough
+                 * advances it by the sentinel step, and a microstep branch
+                 * that does not assign pc itself would otherwise fall through
+                 * on the first ready cycle and skip the remaining microsteps.
+                 * The final microstep overrides this with its own successor. */
+                fprintf(out, "%s <= %s; ", cfg->pc, cfg->pc);
                 emit_body(out, ins[step].body, 0);
                 fprintf(out, " end\n");
             }
