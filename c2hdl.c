@@ -43,7 +43,11 @@ typedef struct {
 typedef enum {
     MSP_OPERAND_NONE = 0, MSP_OPERAND_REGISTER, MSP_OPERAND_IMMEDIATE,
     MSP_OPERAND_INDIRECT, MSP_OPERAND_INDIRECT_AUTO, MSP_OPERAND_INDEXED,
-    MSP_OPERAND_ABSOLUTE
+    MSP_OPERAND_ABSOLUTE,
+    /* A bare symbol/address operand ("mov table, r12"): objdump prints the
+     * encoded displacement, and the resolved absolute address lives in the
+     * trailing ";PC rel. 0x...." comment. */
+    MSP_OPERAND_SYMBOLIC
 } MspOperandKind;
 
 typedef struct {
@@ -70,7 +74,9 @@ typedef struct {
     char wdata[ARG_CAP];        /* store data, empty -> msp_tmp */
     char effect[BODY_CAP];      /* statements run when the transfer completes */
     char custom[BODY_CAP * 3];  /* target-specific full body override */
-    int pc_load;                /* ARM: final substep redirects pc from rdata_w */
+    /* The final substep redirects pc from the register named in rd (the
+     * MSP430 call through a memory operand) instead of falling through. */
+    int pc_load;
 } MspSubstep;
 
 typedef struct {
@@ -897,14 +903,58 @@ static void msp_take_operand(const char **cursor, const char *end,
     if (out->reg >= 0) {
         out->kind = MSP_OPERAND_REGISTER;
     } else {
-        out->kind = MSP_OPERAND_ABSOLUTE;
+        /* A bare operand is a PC-relative reference: objdump prints the
+         * encoded displacement here and the resolved effective address in the
+         * trailing ";PC rel. 0x...." comment, which is applied later. */
+        out->kind = MSP_OPERAND_SYMBOLIC;
         msp_parse_number(out->text, &out->value, &out->has_value);
-        if (out->has_value) {
-            out->address = (uint32_t)out->value;
-            out->has_address = 1;
-        }
     }
     *cursor = p;
+}
+
+/* objdump prints a PC-relative operand as its encoded displacement
+ * ("mov 0x02fe, r12") and resolves it in the comment (";PC rel. 0x0300").  The
+ * displacement alone addresses the instruction stream, so a bare operand is
+ * only usable together with that comment.  Both operands can be PC-relative and
+ * the comment lists them in operand order; an emulated instruction says "PC
+ * rel. abs addr 0x0300" instead.  When the two lists disagree the operands are
+ * left as printed and the normal unsupported-operand diagnostics apply. */
+static void msp_resolve_pc_relative(Instruction *item)
+{
+    const char *p = item->comment;
+    int printed = 0;
+    int mentioned = 0;
+    int i;
+    for (i = 0; i < item->msp_argc; ++i)
+        if (item->msp_ops[i].kind == MSP_OPERAND_SYMBOLIC)
+            ++printed;
+    for (p = item->comment; (p = strstr(p, "PC rel.")) != NULL; p += 8)
+        ++mentioned;
+    if (!printed || printed != mentioned)
+        return;
+    p = item->comment;
+    for (i = 0; i < item->msp_argc; ++i) {
+        MspOperand *op = &item->msp_ops[i];
+        const char *hex;
+        char *end;
+        unsigned long value;
+        if (op->kind != MSP_OPERAND_SYMBOLIC)
+            continue;
+        p = strstr(p, "PC rel.");
+        hex = p + strlen("PC rel.");
+        while (*hex && !(hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')))
+            ++hex;
+        if (!hex[0])
+            return;
+        value = strtoul(hex, &end, 16);
+        if (end == hex || (*end && *end != ',' && !isspace((unsigned char)*end)))
+            return; /* an unresolved "0x05lx" placeholder: keep it unsupported */
+        op->address = (uint32_t)value;
+        op->has_address = 1;
+        op->value = (long long)value;
+        op->has_value = 1;
+        p = end;
+    }
 }
 
 static void parse_msp430_operands(Instruction *item, char *text)
@@ -960,7 +1010,8 @@ static int msp_operand_is_memory(const MspOperand *op)
     return op->kind == MSP_OPERAND_INDIRECT ||
            op->kind == MSP_OPERAND_INDIRECT_AUTO ||
            op->kind == MSP_OPERAND_INDEXED ||
-           op->kind == MSP_OPERAND_ABSOLUTE;
+           op->kind == MSP_OPERAND_ABSOLUTE ||
+           op->kind == MSP_OPERAND_SYMBOLIC;
 }
 
 static const char *msp_stack_register(void)
@@ -997,8 +1048,11 @@ static void msp_effective_address(const MspOperand *op, char of[ARG_CAP],
         copy_string(base, ARG_CAP, reg);
         break;
     case MSP_OPERAND_ABSOLUTE:
+    case MSP_OPERAND_SYMBOLIC:
         if (!op->has_address)
-            msp_unsupported(NULL, "absolute operand with an unresolved symbol");
+            msp_unsupported(NULL, op->kind == MSP_OPERAND_SYMBOLIC ?
+                            "PC-relative operand with no resolved address in the disassembly comment" :
+                            "absolute operand with an unresolved symbol");
         (void)snprintf(of, ARG_CAP, "%u", (unsigned)op->address);
         copy_string(base, ARG_CAP, "0");
         break;
@@ -1608,19 +1662,42 @@ static void translate_msp430(Instruction *item)
         return;
     }
     if (streq(op, "call")) {
-        /* call #imm is direct; call Rn pushes the fallthrough and jumps
-         * through the register.  Both push first, so the return address is in
-         * memory before pc moves. */
+        /* call #imm is direct; call Rn jumps through the register; a memory
+         * operand (call @Rn, X(Rn), &addr, or the symbolic PC-relative form)
+         * loads the new PC from that address, which needs a second memory
+         * transaction after the return address is pushed.  Every form pushes
+         * first, so the return address is in memory before pc moves. */
         int indirect = src && src->kind == MSP_OPERAND_REGISTER;
+        int memory_target = src && msp_operand_is_memory(src);
         char call_target[ARG_CAP];
-        if (!indirect &&
+        if (!indirect && !memory_target &&
             (!src || src->kind != MSP_OPERAND_IMMEDIATE || !src->has_value))
-            msp_unsupported(item, "call needs a numeric or register target");
+            msp_unsupported(item, "call needs an immediate, register or memory target");
         if (indirect) {
             copy_string(call_target, ARG_CAP, src->text);
             mark_register(src->text);
-        } else {
+        } else if (!memory_target) {
             copy_string(call_target, ARG_CAP, src->text + 1);
+        } else {
+            char of[ARG_CAP];
+            char base[ARG_CAP];
+            msp_effective_address(src, of, base);
+            copy_string(call_target, ARG_CAP, "msp_ret");
+            msp_add_substep(item, 0, 2, of, base, "msp_ret", "", NULL);
+            item->substep[item->substep_count - 1].pc_load = 1;
+            if (src->kind == MSP_OPERAND_INDIRECT_AUTO) {
+                /* @Rn+ steps the pointer when the read completes, as in every
+                 * other post-increment operand. */
+                StrBuf inc;
+                sb_init(&inc);
+                sb_printf(&inc, "%s <= %s + %s; ", src->reg_name, src->reg_name,
+                          msp_auto_step(src->reg_name, 0));
+                copy_string(item->substep[item->substep_count - 1].effect,
+                            BODY_CAP, inc.s);
+                free(inc.s);
+            }
+            mark_register("msp_ret");
+            msp_mark_internal("msp_ret");
         }
         item->flags |= INS_CONTROL | INS_LINK | INS_MEMORY;
         item->mem_load = 0;
@@ -1633,16 +1710,20 @@ static void translate_msp430(Instruction *item)
         mark_register("msp_entry");
         mark_register(msp_stack_register());
         item->target = (uint32_t)src->value;
-        /* `call r4` has no literal target: the register's unused value field
-         * would otherwise become a bogus address 0 and send the liveness
-         * analysis down a nonexistent edge. */
-        item->has_target = !indirect;
+        /* `call r4` and `call @r4` have no literal target: the operand's
+         * unused value field would otherwise become a bogus address 0 and send
+         * the liveness analysis down a nonexistent edge. */
+        item->has_target = !indirect && !memory_target;
         sb_init(&b);
         sb_printf(&b, "if(!valid) begin %s <= %s - 2; addr = $signed(%s) - $signed(2); valid <= 1; write <= 1; size <= 2; wdata <= pc + %d; ",
                   msp_stack_register(), msp_stack_register(), msp_stack_register(),
                   item->length ? (int)item->length : sentinel_step());
         sb_printf(&b, "pc <= pc; end else if(valid && !ready) begin pc <= pc; end ");
-        if (indirect)
+        if (memory_target)
+            /* The pushed return address is only half the call: hand over to the
+             * substep that reads the target from memory. */
+            sb_printf(&b, "else if(valid && ready) begin valid <= 0; msp_step <= 2'd1; pc <= pc; end");
+        else if (indirect)
             sb_printf(&b, "else if(valid && ready) begin valid <= 0; pc <= %s; end",
                       call_target);
         else
@@ -3438,6 +3519,7 @@ static void read_assembly(const Config *cfg)
             if (pending_comment)
                 copy_string(item->comment, ARG_CAP, pending_comment);
             parse_msp430_operands(item, rest);
+            msp_resolve_pc_relative(item);
             msp_mark_operands(item);
         } else {
             normalize_args(item, rest);
@@ -3534,7 +3616,11 @@ static void read_assembly(const Config *cfg)
                         sb_printf(&sb2, "%s = rdata_w; ",
                                   sub->rd[0] ? sub->rd : "msp_ld");
                     sb_printf(&sb2, "%s ", sub->effect);
-                    if (k + 1 == parent.substep_count)
+                    if (sub->pc_load)
+                        /* The loaded value is the new architectural pc (a call
+                         * through a memory operand), not the fallthrough. */
+                        sb_printf(&sb2, "msp_step <= 2'd0; pc <= %s;", sub->rd);
+                    else if (k + 1 == parent.substep_count)
                         sb_printf(&sb2, "msp_step <= 2'd0; pc <= 'h%X;",
                                   parent.next_pc);
                     else

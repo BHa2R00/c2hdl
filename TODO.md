@@ -201,10 +201,17 @@ example 清单（11 个 .c）：
 - [x] 补齐 `cmp` 存储器目的（directed/binarysearch/levenshtein）与 `xor` 存储器目的
       （insertsort/quicksort）：commit `11f436f`。这 8 个 driver 在本机
       `bash tests/regress.sh msp430` 全 PASS、0 条 NOP 警告。
-- [ ] `call` 非数值目标仍然显式报错（`call needs a numeric or register target`）。
-      `helloworld` 的 0x528 属这类；而且它在本机还链接不上
-      （`include/stdio.h:126` undefined reference to `lfsr`），所以没有任何 helloworld
-      的 msp430 构建可以拿来验证。按 §1 它是交互式 example，不进入回归。
+- [x] `call` 的存储器目标：`call @Rn`、`call X(Rn)`、`call @Rn+`、`call &addr`
+      现在都按「先压返回地址、再从操作数地址读出新 PC」实现（第二个访存在
+      substep 里做，`substep.pc_load` 让 `pc <= msp_ret` 成为架构 PC 的
+      转移，而不是复制微步骤的 fallthrough）。顺带补上 PC 相对（objdump 裸字面
+      操作数 + `;PC rel. 0x....` 注释）的地址解析：之前这类操作数被当成打印的
+      位移当地址用，`mov 0x0012, r12` 会去读指令流里的字。新增
+      `tests/fixtures/msp430/call_memory.s`，`tests/fixtures.sh msp430` 四档全 PASS，
+      `tests/regress.sh msp430` 8 个 driver 全 PASS。
+      `helloworld` 的 0x528 是 `call r4`（寄存器形式，本来就支持）；该 example
+      在本机仍链接不上（`include/stdio.h:126` undefined reference to `lfsr`），
+      且按 §1 它是交互式 example，不进入回归。
 - [x] 复核 16 位语义：`.b/.w`、奇偶地址、回绕、符号扩展、SR 标志（carry=无借位）：
       commit `11f436f` 修了 subc/flag/内存形式，回归的 golden 比对通过。
 - [x] 从 flat pc + `msp_step` 升级到稠密 `mealy_state` 超状态调度。
@@ -229,7 +236,7 @@ example 清单（11 个 .c）：
 - [x] `test-arch.sh msp430`：`directed.c` + 宿主机 golden 已跑，8 个 driver 口径
       已接进 `test-arch.sh`（委派 `tests/regress.sh msp430`）。✅ commit `c337f22`
 - [x] MSP430 定向测试（ARCHTODO §8.2）：`tests/fixtures/msp430/{addressing,alu_memory,
-      call_ret,chains,conditions,sp_autoinc}.s`，`tests/fixtures.sh msp430` 三档全 PASS。
+      call_memory,call_ret,chains,conditions,sp_autoinc}.s`，`tests/fixtures.sh msp430` 三档全 PASS。
       `chains.s` 走 r11–r15 的直线链，`--opt1` 下 `forwarded 7 / eliminated 7`，
       最终 RAM 与 base/opt 一致。
       由此暴露并修掉两个微步骤缺陷（commit 1a0a1c7）：外层 fallthrough 的
