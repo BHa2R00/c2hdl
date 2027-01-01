@@ -64,14 +64,14 @@ RAM image by the harness.
 | arm | prime | 170 | 2707 | 2591 | - | 2827 | 438 | 430 |
 | arm | quicksort | 205 | 5640 | 5539 | - | 8613 | 518 | 507 |
 | arm | tea | 159 | 738 | 523 | - | 727 | 416 | 363 |
-| msp430 | binarysearch | 116 | 1032 | 702 | - | 972 | 293 | 237 |
-| msp430 | fibonacci | 57 | 701 | 689 | - | 1087 | 175 | 163 |
-| msp430 | insertsort | 165 | 12078 | 11112 | - | 17464 | 412 | 371 |
-| msp430 | jal_symbol | 50 | 563 | 458 | - | 628 | 163 | 151 |
-| msp430 | levenshtein | 151 | 63556 | 53074 | - | 74890 | 367 | 318 |
-| msp430 | prime | 193 | 6230 | 3491 | - | 4131 | 450 | 388 |
-| msp430 | quicksort | 252 | 6531 | 6006 | - | 9498 | 629 | 583 |
-| msp430 | tea | 242 | 2069 | 1564 | - | 2062 | 555 | 485 |
+| msp430 | binarysearch | 116 | 1032 | 702 | 702 | 972 | 293 | 237 |
+| msp430 | fibonacci | 57 | 701 | 689 | 689 | 1087 | 175 | 163 |
+| msp430 | insertsort | 165 | 12078 | 11112 | 11112 | 17464 | 412 | 371 |
+| msp430 | jal_symbol | 50 | 563 | 458 | 458 | 628 | 163 | 151 |
+| msp430 | levenshtein | 151 | 63556 | 53074 | 53074 | 74890 | 367 | 318 |
+| msp430 | prime | 193 | 6230 | 3491 | 3491 | 4131 | 450 | 388 |
+| msp430 | quicksort | 252 | 6531 | 6006 | 6006 | 9498 | 629 | 583 |
+| msp430 | tea | 242 | 2069 | 1564 | 1564 | 2062 | 555 | 485 |
 
 ## Superstate statistics
 
@@ -132,9 +132,14 @@ cycle columns show.
 ## `--opt1` forwarding and dead-write elimination
 
 `--opt1` implies `--opt` and adds greedy dataflow forwarding plus dead
-register-write elimination.  RV32E/I/M implement it; ARM and MSP430 report
-`--opt1 is not implemented for target ...` (rc 2) and the harness records the
-variant as unsupported.
+register-write elimination.  RV32E/I/M and MSP430 implement it; ARM reports
+`--opt1 is not implemented for target arm` (rc 2) and the harness records the
+variant as unsupported.  For MSP430 every example reports 0 forwarded reads and
+0 eliminated writes: the straight-line runs GCC emits there either carry flag
+side effects (which `--opt1` does not touch) or define only the callee-saved
+r4-r10, which the C ABI keeps live.  The analysis runs and is verified by
+`tests/fixtures/msp430/chains.s`, which chains values through the caller-saved
+r11-r15 (7 forwarded reads, 7 eliminated writes) and stores them unchanged.
 
 | target | example | forwarded reads | eliminated dead writes | changed regions |
 | --- | --- | --- | --- | --- |
@@ -162,6 +167,14 @@ variant as unsupported.
 | rv32im | prime | 3 | 3 | 3 |
 | rv32im | quicksort | 15 | 15 | 14 |
 | rv32im | tea | 41 | 39 | 12 |
+| msp430 | binarysearch | 0 | 0 | 0 |
+| msp430 | fibonacci | 0 | 0 | 0 |
+| msp430 | insertsort | 0 | 0 | 0 |
+| msp430 | jal_symbol | 0 | 0 | 0 |
+| msp430 | levenshtein | 0 | 0 | 0 |
+| msp430 | prime | 0 | 0 | 0 |
+| msp430 | quicksort | 0 | 0 | 0 |
+| msp430 | tea | 0 | 0 | 0 |
 
 ## Cycle totals
 
@@ -194,8 +207,10 @@ For every target and every example the harness checks:
 
 Remaining explicitly rejected modes:
 
-* `--opt1` on `arm` and `msp430`;
+* `--opt1` on `arm`;
 * `--opt1` on `rv32e/rv32i/rv32im` is implemented but does not change superstate
   scheduling, so its cycle count equals `--opt`;
+* on the current MSP430 examples `--opt1` forwards nothing (see above), so its
+  counts equal `--opt`;
 * `m68k` is not implemented at all (no parser/target spec yet).
 

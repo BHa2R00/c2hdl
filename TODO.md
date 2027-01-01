@@ -15,11 +15,11 @@
 | --- | --- | --- | --- | --- |
 | rv32e/em/i/im/rv64i | 有 | 稠密 `mealy_state` 超状态调度 | 有 | 有 |
 | arm (armv4t-a32) | 有 | 稠密 `mealy_state` 超状态调度 | 拒绝 | 有 |
-| msp430 | 有 | 稠密 `mealy_state` 超状态调度 | 拒绝 | 有 |
+| msp430 | 有 | 稠密 `mealy_state` 超状态调度 | 有（当前例子的转发统计为 0） | 有 |
 | m68k | 无 | - | - | - |
 
-（本表已按 `main @ d48cc03` 更新：arm/msp430 的 `--axi` 已实现并进入回归，
-`--opt1` 仍然显式拒绝，见 §5.2 / §7。）
+（本表已更新：arm/msp430 的 `--axi` 已实现并进入回归；msp430 的 `--opt1`
+已实现并被回归执行，arm 仍显式拒绝，见 §5.2 / §7。）
 
 已复现的缺口（下面几条是开工时的记录，逐条状态见 §4–§8）：
 - rv32im `prime`：`rem` 未映射 → `warning: unmapped instruction at 00000528: rem`，被发成 NOP。
@@ -80,7 +80,7 @@ example 清单（11 个 .c）：
 - [x] `git mv TODO.md ARCHTODO.md`（保留规范全文与既有复选项），本文件成为新的 TODO.md。
 - [x] 后续引用规范一律指向 `ARCHTODO.md`；完成项回填到 `ARCHTODO.md` 复选框。
       已回填：157 项里 85 项标 `[x]`、72 项仍 `[ ]`。只勾有实测依据的条目；
-      仍开放的包括 m68k 全部、MSP430/ARM 的 `--opt1`、
+      仍开放的包括 m68k 全部、ARM 的 `--opt1`、
       flags 读写元数据与活性判断、微步骤 substep 调试编号、
       MSP430 `pc/sp/sr/cg` 别名与 SP 字节自动递增规则、m68k 的
       `c2hdl.sh`/`test-arch.sh`/linker script、`ARCHTODO §8.2/§8.3` 定向 fixture。
@@ -207,11 +207,21 @@ example 清单（11 个 .c）：
       状态寄存器。`tests/fixtures.sh msp430`/`arm` 三档全 PASS，
       `tests/regress.sh rv32e/rv32im/arm/msp430` 全 PASS、无回归。
 - [x] 实现 `--axi`（16 位数据路径 + byte lane/WSTRB + 反压）：commit `11adace`，已进回归。
-- [ ] MSP430 的 `--opt1`。**未做**，仍然显式拒绝（rc 2），回归记 `opt1=unsupported`。
+- [x] MSP430 的 `--opt1`：已实现并进入回归（`opt1` 档不再报 `unsupported`）。
+      与 RV32 共用同一份 `opt1_build_atoms` 分析（抽成函数），MSP430 的稠密阻塞
+      链直接用它输出 `reg = expr` 并丢弃死写；`opt1_instruction_access` 从
+      MSP430 多语句 body 读取写集（`msp_tmp = ...; sr_n <= ...; r4 <= msp_tmp;`），
+      `opt1_external_return_live` 按 MSP430 C ABI（r1、r4–r10 callee-saved）
+      建模；`call rN` 无字面目标，间接转移令活性保守（`UINT32_MAX`）。
+      当前 8 个 msp430 example 的转发计数为 0（GCC 直线段要么带标志副作用、
+      要么只动 callee-saved 寄存器），如实记录在 `PERF.md`；
+      `tests/fixtures.sh msp430` 四档（base/base_rnd/opt/opt1）全 PASS。
 - [x] `test-arch.sh msp430`：`directed.c` + 宿主机 golden 已跑，8 个 driver 口径
       已接进 `test-arch.sh`（委派 `tests/regress.sh msp430`）。✅ commit `c337f22`
 - [x] MSP430 定向测试（ARCHTODO §8.2）：`tests/fixtures/msp430/{addressing,alu_memory,
-      call_ret,conditions,sp_autoinc}.s`，`tests/fixtures.sh msp430` 三档全 PASS。
+      call_ret,chains,conditions,sp_autoinc}.s`，`tests/fixtures.sh msp430` 三档全 PASS。
+      `chains.s` 走 r11–r15 的直线链，`--opt1` 下 `forwarded 7 / eliminated 7`，
+      最终 RAM 与 base/opt 一致。
       由此暴露并修掉两个微步骤缺陷（commit 1a0a1c7）：外层 fallthrough 的
       `pc <= pc + 2` 让非首微步骤在第一次 ready 时提前离开状态；多微步骤 body 在
       转换期固化 `next_pc`，而末条指令的长度当时还是 0。

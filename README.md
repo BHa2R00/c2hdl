@@ -193,7 +193,8 @@ the original one-instruction-per-state FSM for differential regression:
 </pre>
 
 `--opt1` implies `--opt` and adds greedy dataflow forwarding plus dead register
-write elimination. In each pure combinational, memory-issue, or memory-complete
+write elimination. RV32E/I/M and MSP430 implement it; ARM still rejects it. In
+each pure combinational, memory-issue, or memory-complete
 region, a definition such as `r1 = r2 + r3` can be folded into the following
 `r4 = r1 * a1`, producing `r4 = (r2 + r3) * a1`. The substituted expression is
 immediately available to the next instruction, so chains of three or more
@@ -208,6 +209,13 @@ superstate schedule is unchanged; its additional benefit is fewer intermediate
 register writes and redundant dataflow, not a second reduction of the same
 states. Use `--opt1 --axi` to combine it with the AXI4-Lite adapter.
 
+On the current MSP430 examples no straight-line run is eligible: GCC's runs
+either carry flag side effects or define only the callee-saved r4-r10, which
+the C ABI keeps visible, so the forwarding counters stay at zero there. The
+analysis does run: `tests/fixtures/msp430/chains.s` chains values through
+r11-r15 and reports `--opt1 forwarded 7 register reads, eliminated 7 dead
+writes in 4 code regions`, with the same final RAM as `--no-opt`.
+
 ### Architecture support matrix
 
 `c2hdl.c` converts the disassembly of several targets. The converter decodes
@@ -219,8 +227,12 @@ dense `mealy_state` numbering.
 | `-t` / `-arch` | State | Data | Endianness | Memory | `--opt` | `--opt1` | `--axi` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `rv32e`, `rv32em`, `rv32i`, `rv32im`, `rv64i` | dense `mealy_state` | 32/64-bit | little | `lw/lh/lb` + signed/unsigned | yes | yes | yes |
-| `msp430` | flat `pc`, one microstep per state | 16-bit | little | `.w`/`.b` at byte addresses | pure runs merged | rejected | yes |
-| `arm` (`armv4t-a32`) | flat `pc`, one microstep per state | 32-bit | little | word/halfword/byte, signed loads | pure runs merged | rejected | yes |
+| `msp430` | dense `mealy_state` | 16-bit | little | `.w`/`.b` at byte addresses | dense blocking chain | yes (no eligible run in the current examples) | yes |
+| `arm` (`armv4t-a32`) | dense `mealy_state` | 32-bit | little | word/halfword/byte, signed loads | dense blocking chain | rejected | yes |
+
+Both non-RISC-V targets use the same dense `mealy_state` numbering as RV32
+under `--opt` (a microstep inside a multi-step instruction keeps the state and
+advances an internal microstep counter); `--no-opt` keeps the flat `pc`.
 
 `--axi` uses the same AXI4-Lite adapter on every target. ARM's 32-bit data path,
 byte lanes and size codes (log2 width) are already what the adapter expects;
@@ -321,9 +333,9 @@ final RAM between variants. The AXI and random-ready runs are checked but not
 printed; the reported line is the instruction count, the superstate statistics
 and the cycle counts for the plain runs.
 
-A variant the target rejects (`--opt1` on `arm` or `msp430`, which exits with
-status 2) is reported as `opt1=unsupported` and the rest of the target still
-runs. `bash tests/regress.sh all` walks every implemented target and skips the
+A variant the target rejects (`--opt1` on `arm`, which exits with status 2) is
+reported as `opt1=unsupported` and the rest of the target still runs.
+`bash tests/regress.sh all` walks every implemented target and skips the
 ones with no linker script yet (currently `m68k`) instead of failing; naming
 such a target explicitly still fails loudly.
 

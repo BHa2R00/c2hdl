@@ -34,16 +34,16 @@
 - MSP430 软件乘法/除法的辅助例程来自
   `/usr/lib/gcc/msp430-elf/16/430/libmul_none.a` + `libgcc.a`，
   `test-arch.sh` 显式链接，最终 objdump 无未解析符号。
-- `-mabi` 对 msp430/arm 报错退出；`--opt1` 与 `--axi` 对新目标在 CLI 明确
-  拒绝；未映射指令/寻址方式/谓词一律报错（含原 asm 行与 PC），不生成 NOP。
+- `-mabi` 对 msp430/arm 报错退出；`--axi` 对新目标可用，`--opt1` 在 msp430
+  可用、在 arm 仍明确拒绝；未映射指令/寻址方式/谓词一律报错（含原 asm 行与 PC），不生成 NOP。
 
 仍未完成（不得视为已支持）：
 - m68k 后端完全未实现（只有 `arm.ld` 之外的 TODO 规划）。
-- MSP430/ARM 的 `--opt` 只做“纯寄存器直线段合并”，没有 RV32 那样的
-  dense `mealy_state` 超状态调度与 `--opt1`；两目标都保持架构 `pc` 作为
-  状态寄存器，配对微步骤由内部 `msp_step` 选择。
-- MSP430/ARM 不支持 `--axi`，也未做 DWARF C 变量探针与独立行为参考模型的
-  回归（目前只用最终 RAM 与宿主机 golden 对比）。
+- ARM 的 `--opt1` 仍然拒绝；MSP430 的 `--opt1` 已接入与 RV32 相同的转发
+  分析，但当前 example 上没有可转发的直线段（统计为 0），且 ARM 还没有
+  NZCV 活性判断。
+- MSP430/ARM 支持 `--axi`（commit 11adace），但仍未做 DWARF C 变量探针与
+  独立行为参考模型的回归（目前只用最终 RAM 与宿主机 golden 对比）。
 - ARM 未覆盖 64 位乘加 `umull/umlal/smull/smlal`、`swp`、cp15 协处理器与
   异常模型；`bx`/`ldr pc` 之外的异常返回语义不在首阶段范围。
 - ARM 多寄存器传送要求基址不在寄存器列表中，且 `stm` 保存 `pc` 会报错。

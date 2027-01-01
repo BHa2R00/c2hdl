@@ -20,7 +20,7 @@ TIMEOUT=${TIMEOUT:-300}
 HOSTCC=${HOSTCC:-cc}
 IVERILOG=${IVERILOG:-iverilog}
 VVP=${VVP:-vvp}
-VARIANT_FILTER=${VARIANT_FILTER:-"base opt"}
+VARIANT_FILTER=${VARIANT_FILTER:-"base opt opt1"}
 SELECT=${1:-all}
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "missing dependency: $1" >&2; exit 2; }; }
@@ -160,7 +160,15 @@ run_fixture() {
     for suffix in "" _rnd; do
       if [[ $suffix == _rnd && $variant != base ]]; then continue; fi
       local run_name="$variant$suffix"
-      if ! run_variant "$work/$run_name" "$run_name" "$src" "${flags[@]}"; then
+      local rc=0
+      run_variant "$work/$run_name" "$run_name" "$src" "${flags[@]}" || rc=$?
+      if [[ $rc == 2 ]]; then
+        # The target rejects the variant (ARM --opt1): skip it like regress.sh.
+        rm -rf "$work/$run_name"
+        reported+="$run_name unsupported | "
+        continue
+      fi
+      if [[ $rc != 0 ]]; then
         exit 1
       fi
       reported+="$run_name ok | "
