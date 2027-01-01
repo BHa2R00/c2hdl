@@ -161,7 +161,10 @@ example 清单（11 个 .c）：
 - [x] `test-arch.sh arm`：已跑 `example/directed.c` + 宿主机 golden（29 值），
       并把 8 个 driver 口径接进 `test-arch.sh`（委派 `tests/regress.sh arm`），
       再加 ARM 覆盖清单校验。✅ commit `c337f22`
-- [ ] ARM 定向测试（ARCHTODO §8.3）。**未做**。
+- [x] ARM 定向测试（ARCHTODO §8.3）：`tests/fixtures/arm/{data_proc,load_store,multi,
+      branch_indirect}.s` 加上原有 `conditions.s`，与 `tests/fixtures.sh arm` 一起跑
+      base/base_rnd/opt 三档全 PASS。顺带修了 `mov lr, pc` 被并进前一条指令超状态
+      导致 `pc + 8` 读错地址的缺陷（commit 920e6b5）。
 
 ## 6. 步骤 2.2：arch=m68k（68020 整数、大端）完整支持 + 并行化优化 + 回归
 - [ ] `TARGET_M68K`/`spec_m68k`：`%d0-%d7`、`%a0-%a7`、`sp/a7`、`fp/a6`、`pc`、CCR(X/N/Z/V/C)；`-t/-arch m68k`（别名 `m68020`）。
@@ -193,7 +196,11 @@ example 清单（11 个 .c）：
 - [ ] MSP430 的 `--opt1`。**未做**，仍然显式拒绝（rc 2），回归记 `opt1=unsupported`。
 - [x] `test-arch.sh msp430`：`directed.c` + 宿主机 golden 已跑，8 个 driver 口径
       已接进 `test-arch.sh`（委派 `tests/regress.sh msp430`）。✅ commit `c337f22`
-- [ ] MSP430 定向测试（ARCHTODO §8.2）。**未做**。
+- [x] MSP430 定向测试（ARCHTODO §8.2）：`tests/fixtures/msp430/{addressing,alu_memory,
+      call_ret,conditions,sp_autoinc}.s`，`tests/fixtures.sh msp430` 三档全 PASS。
+      由此暴露并修掉两个微步骤缺陷（commit 1a0a1c7）：外层 fallthrough 的
+      `pc <= pc + 2` 让非首微步骤在第一次 ready 时提前离开状态；多微步骤 body 在
+      转换期固化 `next_pc`，而末条指令的长度当时还是 0。
 
 ## 8. 步骤 2.4：rv32 / arm / m68k / msp430 横向性能对比
 - [x] 统一 harness：`tests/regress.sh` 的 `AXI` 默认 1，档位 base/opt/opt1
