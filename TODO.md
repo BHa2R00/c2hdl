@@ -14,8 +14,8 @@
 | 目标 | parser | `--opt` | `--opt1` | `--axi` |
 | --- | --- | --- | --- | --- |
 | rv32e/em/i/im/rv64i | 有 | 稠密 `mealy_state` 超状态调度 | 有 | 有 |
-| arm (armv4t-a32) | 有 | 纯寄存器直线段合并（pc 仍为状态寄存器） | 拒绝 | 有 |
-| msp430 | 有 | 同上（flat pc + `msp_step`） | 拒绝 | 有 |
+| arm (armv4t-a32) | 有 | 稠密 `mealy_state` 超状态调度 | 拒绝 | 有 |
+| msp430 | 有 | 稠密 `mealy_state` 超状态调度 | 拒绝 | 有 |
 | m68k | 无 | - | - | - |
 
 （本表已按 `main @ d48cc03` 更新：arm/msp430 的 `--axi` 已实现并进入回归，
@@ -77,7 +77,7 @@ example 清单（11 个 .c）：
 - [x] `git mv TODO.md ARCHTODO.md`（保留规范全文与既有复选项），本文件成为新的 TODO.md。
 - [x] 后续引用规范一律指向 `ARCHTODO.md`；完成项回填到 `ARCHTODO.md` 复选框。
       已回填：157 项里 85 项标 `[x]`、72 项仍 `[ ]`。只勾有实测依据的条目；
-      仍开放的包括 m68k 全部、MSP430/ARM 的稠密 `mealy_state` 与 `--opt1`、
+      仍开放的包括 m68k 全部、MSP430/ARM 的 `--opt1`、
       flags 读写元数据与活性判断、微步骤 substep 调试编号、
       MSP430 `pc/sp/sr/cg` 别名与 SP 字节自动递增规则、m68k 的
       `c2hdl.sh`/`test-arch.sh`/linker script、`ARCHTODO §8.2/§8.3` 定向 fixture。
@@ -146,9 +146,12 @@ example 清单（11 个 .c）：
       这是覆盖这些语义的实测依据。`umull/smull` 在这 8 个镜像里**不出现**；
       出现时由 `arm_decode_opcode` 显式拒绝（见上一项实测）。
 5.2 优化（任务要求的“相应所有并行化优化”）
-- [ ] 让 ARM 走与 RV32 相同的稠密 `mealy_state` 超状态调度。**未做**：arm 仍是
-      flat `pc` + `msp_step`，只有纯寄存器直线段合并（`--opt` 已做，commit `11f436f`
-      补了谓词分组）。`PERF.md` 的 superstate 列就是这个形态。
+- [x] 让 ARM 走与 RV32 相同的稠密 `mealy_state` 超状态调度。
+      `--opt` 下 ARM 改用稠密 `mealy_state` 调度（与 RV32/MSP430 共用
+      `emit_state_body`/`emit_baseline_group` 的 dense 路径）：纯寄存器直线段
+      合并成一条阻塞链，访存/控制指令保持非阻塞 ready 握手，`pc` 变成
+      `mealy_state_arch(mealy_state)` 驱动的 wire。`--no-opt` 仍用 flat `pc`。
+      `tests/fixtures.sh arm` 三档全 PASS，`tests/regress.sh arm` 全 PASS。
 - [ ] NZCV 读写元数据 + 活性判断，条件执行不破坏顺序。**未做**。
 - [ ] 实现 ARM 的 `--opt1`。**未做**，仍然显式拒绝（`--opt1 is not implemented
       for target arm`，rc 2），回归记为 `opt1=unsupported`——不会静默无操作。
@@ -191,7 +194,15 @@ example 清单（11 个 .c）：
       的 msp430 构建可以拿来验证。按 §1 它是交互式 example，不进入回归。
 - [x] 复核 16 位语义：`.b/.w`、奇偶地址、回绕、符号扩展、SR 标志（carry=无借位）：
       commit `11f436f` 修了 subc/flag/内存形式，回归的 golden 比对通过。
-- [ ] 从 flat pc + `msp_step` 升级到稠密 `mealy_state` 超状态调度。**未做**。
+- [x] 从 flat pc + `msp_step` 升级到稠密 `mealy_state` 超状态调度。
+      `--opt` 下 MSP430/ARM 改用与 RV32 相同的稠密 `mealy_state` 调度：每个
+      group 一个 state 索引，`pc` 变成 `mealy_state_arch(mealy_state)` 驱动的
+      wire，指令 body 里的 `pc <= <expr>` 在 `emit_state_body` 里改写成
+      `mealy_state <= <state>`（字面地址查稠密表、`pc <= pc` 保持当前 state、
+      计算地址走 `mealy_arch_state`）。多微步骤（`msp_step`）保持 state 不变、
+      靠 `msp_step` 推进；纯直线段合并成一条阻塞链。`--no-opt` 仍用 flat `pc`
+      状态寄存器。`tests/fixtures.sh msp430`/`arm` 三档全 PASS，
+      `tests/regress.sh rv32e/rv32im/arm/msp430` 全 PASS、无回归。
 - [x] 实现 `--axi`（16 位数据路径 + byte lane/WSTRB + 反压）：commit `11adace`，已进回归。
 - [ ] MSP430 的 `--opt1`。**未做**，仍然显式拒绝（rc 2），回归记 `opt1=unsupported`。
 - [x] `test-arch.sh msp430`：`directed.c` + 宿主机 golden 已跑，8 个 driver 口径

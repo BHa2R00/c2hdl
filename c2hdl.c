@@ -520,13 +520,17 @@ static int target_uses_e_register_subset(void)
     return tgt && (tgt->id == TARGET_RV32E || tgt->id == TARGET_RV32EM);
 }
 
-/* The optimized emitter merges straight-line instruction groups, but it has no
- * notion of a paired second microstep sharing one architectural PC, so MSP430
- * uses the flat one-microstep-per-state shape in both --no-opt and --opt until
- * that merger understands the pair. */
+/* The optimized emitter merges straight-line instruction groups and gives each
+ * group a dense `mealy_state`.  MSP430/ARM use the same dense scheduling under
+ * --opt (selected by `msp_optimize`); in --no-opt they keep the flat pc-valued
+ * state register, where `pc` itself is the case selector. */
 static int use_optimized(const Config *cfg)
 {
-    return cfg->optimize && !target_is_msp430() && !target_is_arm();
+    if (!cfg->optimize)
+        return 0;
+    if (target_is_msp430() || target_is_arm())
+        return msp_optimize;
+    return 1;
 }
 
 static int target_has_flags(void)
@@ -3785,7 +3789,12 @@ static uint32_t max_instruction_pc(void)
 }
 
 static size_t next_group(size_t first);
+static void emit_next_state(FILE *out, const Instruction *item, int blocking, const char *indent);
 
+/* Dense state index of an architectural pc.  A pc that is not a group leader
+ * (a branch target inside a merged run, or a microstep pc) has no state of its
+ * own and resolves to the sentinel, which the testbench treats as "run to the
+ * next instruction". */
 static size_t state_for_pc(uint32_t pc)
 {
     size_t first = 0;
@@ -4130,6 +4139,84 @@ static void emit_body(FILE *out, const char *body, int blocking)
     }
 }
 
+/* Emit an instruction body under the dense `mealy_state` scheduling.  The
+ * target bodies were written against the flat `pc` register, where
+ * `pc <= <expr>` selects the next instruction.  Under dense scheduling `pc`
+ * is a wire driven by the state table, so each such assignment becomes
+ * `mealy_state <= <state table lookup of expr>`; the literal `pc <= 'hNNNN`
+ * form becomes the dense state of that instruction, `pc <= pc` (the hold used
+ * while a memory transaction waits for ready) keeps the current state, and a
+ * computed target such as `pc <= msp_ret` goes through the same pc->state
+ * function.  Anything else is a converter bug and aborts. */
+static void emit_state_body(FILE *out, const Instruction *item, const char *body,
+                            int blocking, uint32_t self_pc)
+{
+    const char *p = body;
+    while (*p) {
+        if (p[0] == 'p' && p[1] == 'c' && p[2] == ' ' && p[3] == '<' && p[4] == '=') {
+            const char *value = p + 5;
+            char expr[ARG_CAP];
+            size_t len;
+            const char *stop;
+            const char *assign_op = blocking ? "=" : "<=";
+            while (isspace((unsigned char)*value))
+                ++value;
+            stop = strchr(value, ';');
+            if (!stop)
+                die("internal error: dense state body has an unterminated pc assignment");
+            len = (size_t)(stop - value);
+            if (len + 1 >= sizeof(expr))
+                die("internal error: dense state pc assignment is too long");
+            memcpy(expr, value, len);
+            expr[len] = '\0';
+            trim(expr);
+            if (streq(expr, "pc")) {
+                /* Hold the current state: a memory transaction waiting for
+                 * ready, or a microstep that must not advance yet. */
+                fprintf(out, "mealy_state %s mealy_state; ", assign_op);
+            } else if (expr[0] == '\'' || (expr[0] >= '0' && expr[0] <= '9')) {
+                /* A Verilog-sized literal: `'h48` is hex, `16'd12` is decimal.
+                 * Strip the size/precision prefix and parse with the matching
+                 * base so the address digits are not misread. */
+                const char *digits = expr;
+                int base = 10;
+                uint32_t target;
+                if (digits[0] == '\'') {
+                    digits += 2; /* skip "'h" */
+                    base = 16;
+                } else {
+                    const char *tick = strchr(digits, '\'');
+                    if (tick) {
+                        digits = tick + 1; /* skip "16'd" / "8'h" etc. */
+                        if (tick[1] == 'h' || tick[1] == 'H')
+                            base = 16;
+                    }
+                }
+                target = (uint32_t)strtoul(digits, NULL, base);
+                fprintf(out, "mealy_state %s %lu; ", assign_op,
+                        (unsigned long)state_for_pc(target));
+            } else if (target_is_msp430() || target_is_arm()) {
+                /* A computed architectural address (a popped return value, a
+                 * branch register): map it through the dense pc->state table. */
+                fprintf(out, "mealy_state %s mealy_arch_state(%s); ", assign_op, expr);
+            } else {
+                die("internal error: dense state body has an unhandled pc target");
+            }
+            p = stop + 1;
+            continue;
+        }
+        if (blocking && p[0] == '<' && p[1] == '=') {
+            fputc('=', out);
+            p += 2;
+        } else {
+            fputc(*p, out);
+            ++p;
+        }
+    }
+    (void)self_pc;
+    (void)item;
+}
+
 static void emit_debug(FILE *out, const Config *cfg, const Instruction *item)
 {
     int i;
@@ -4163,6 +4250,7 @@ static void emit_baseline_fallthrough(FILE *out, const Config *cfg,
 static void emit_baseline_group(FILE *out, const Config *cfg, size_t first, size_t last)
 {
     size_t i;
+    int dense = use_optimized(cfg);
     for (i = first; i < last; ++i) {
         emit_debug(out, cfg, &ins[i]);
         if (ins[i].is_second_step)
@@ -4172,30 +4260,56 @@ static void emit_baseline_group(FILE *out, const Config *cfg, size_t first, size
              * selected by msp_step: 0 is the head, k is substep k.  Only the
              * last substep advances pc; the others hold it. */
             size_t step;
-            fprintf(out, "'h%08X : begin case(msp_step)\n", ins[i].pc);
+            size_t state = dense ? state_for_pc(ins[i].pc) : 0;
+            if (dense)
+                fprintf(out, "      %lu : begin case(msp_step)\n", (unsigned long)state);
+            else
+                fprintf(out, "'h%08X : begin case(msp_step)\n", ins[i].pc);
             for (step = i; step < last; ++step) {
                 if (step != i && !ins[step].is_second_step)
                     break;
                 fprintf(out, "  %d: begin ", (int)(step - i));
-                /* Every microstep holds pc by default: the outer fallthrough
-                 * advances it by the sentinel step, and a microstep branch
-                 * that does not assign pc itself would otherwise fall through
-                 * on the first ready cycle and skip the remaining microsteps.
-                 * The final microstep overrides this with its own successor. */
-                fprintf(out, "%s <= %s; ", cfg->pc, cfg->pc);
-                emit_body(out, ins[step].body, 0);
+                /* Every microstep holds the state by default: the outer
+                 * fallthrough advances it, and a microstep that does not assign
+                 * the successor itself would otherwise fall through on the
+                 * first ready cycle and skip the remaining microsteps.  The
+                 * final microstep overrides this with its own successor. */
+                if (dense) {
+                    fprintf(out, "mealy_state <= mealy_state; ");
+                    emit_state_body(out, &ins[step], ins[step].body, 0, ins[step].pc);
+                } else {
+                    fprintf(out, "%s <= %s; ", cfg->pc, cfg->pc);
+                    emit_body(out, ins[step].body, 0);
+                }
                 fprintf(out, " end\n");
             }
-            fprintf(out, "  default: begin %s <= %s; end\n", cfg->pc, cfg->pc);
+            if (dense)
+                fprintf(out, "  default: begin mealy_state <= mealy_state; end\n");
+            else
+                fprintf(out, "  default: begin %s <= %s; end\n", cfg->pc, cfg->pc);
             fprintf(out, " endcase end\n");
             while (i + 1 < last && ins[i + 1].is_second_step)
                 ++i;
             continue;
         }
-        fprintf(out, "'h%08X : begin ", ins[i].pc);
-        emit_baseline_fallthrough(out, cfg, &ins[i]);
-        emit_body(out, ins[i].body, 0);
-        fprintf(out, " end\n");
+        if (dense) {
+            size_t state = state_for_pc(ins[i].pc);
+            fprintf(out, "      %lu : begin ", (unsigned long)state);
+            /* Mirror the flat fallthrough: a default non-blocking advance to
+             * the successor state, which a body that assigns the state itself
+             * (a memory hold, a branch target) overrides by ordering.  The
+             * body is emitted with non-blocking state assignments so the last
+             * one wins, exactly as `pc <= pc + len` followed by `pc <= pc`
+             * does in the flat path. */
+            emit_next_state(out, &ins[i], 0, "    ");
+            emit_state_body(out, &ins[i], ins[i].body, 0, ins[i].pc);
+            fprintf(out, " end\n");
+        } else {
+            fprintf(out, "'h%08X : begin ", ins[i].pc);
+            emit_baseline_fallthrough(out, cfg, &ins[i]);
+            emit_body(out, ins[i].body, 0);
+            fprintf(out, " end\n");
+        }
     }
 }
 
@@ -4207,6 +4321,45 @@ static void emit_msp_optimized_group(FILE *out, const Config *cfg,
                                      size_t first, size_t last)
 {
     size_t i;
+    /* Under dense `mealy_state` scheduling the case label is the group's
+     * state index, the bodies are rewritten so their `pc <=` assignments select
+     * the successor state, and the shared fallthrough becomes one explicit
+     * `mealy_state <=` transition.  In --no-opt the flat `pc` register is the
+     * case selector and the old path is kept. */
+    if (use_optimized(cfg)) {
+        size_t has_memory = 0;
+        size_t j;
+        for (j = first; j < last; ++j)
+            if (ins[j].flags & (INS_MEMORY | INS_CONTROL))
+                has_memory = 1;
+        /* A memory or control instruction owns its state and must keep the
+         * non-blocking ready handshake, so it falls back to the dense baseline
+         * path.  ARM additionally refuses to merge an instruction that reads the
+         * pc (rd==15, rm==15) or is predicated, matching the flat path's
+         * `arm_mergeable` guard.  Only a pure straight-line run shares one
+         * blocking chain. */
+        if (target_is_arm()) {
+            for (j = first; j < last; ++j)
+                if (!ins[j].arm_mergeable)
+                    has_memory = 1;
+        }
+        if (!has_memory && last > first) {
+            size_t group_state = state_for_pc(ins[first].pc);
+            emit_debug(out, cfg, &ins[first]);
+            fprintf(out, "      %lu : begin ", (unsigned long)group_state);
+            for (i = first; i < last; ++i) {
+                if (i != first)
+                    emit_debug(out, cfg, &ins[i]);
+                emit_state_body(out, &ins[i], ins[i].body, 1, ins[i].pc);
+                fputc(' ', out);
+            }
+            emit_next_state(out, &ins[last - 1], 1, "      ");
+            fprintf(out, " end\n");
+            return;
+        }
+        emit_baseline_group(out, cfg, first, last);
+        return;
+    }
     if (last <= first + 1 || ins[first].is_second_step ||
         ins[first + 1].is_second_step ||
         (ins[first].flags & (INS_MEMORY | INS_CONTROL))) {
@@ -4243,6 +4396,14 @@ static void emit_next_state(FILE *out, const Instruction *item, int blocking, co
 
 static void emit_dynamic_state(FILE *out, const char *expression, int blocking)
 {
+    if (target_is_msp430() || target_is_arm()) {
+        /* The target is an architectural address carried in a register or
+         * summed from one, so map it through the same dense pc->state table
+         * the sequential path uses. */
+        fprintf(out, "mealy_state %s mealy_arch_state(%s);",
+                blocking ? "=" : "<=", expression);
+        return;
+    }
     fprintf(out, "mealy_state %s ((%s) == %s%s) ? MEALY_RETURN : mealy_arch_state(%s);",
             blocking ? "=" : "<=", expression,
             reg_names[entry_register_index()], initial_suffix(), expression);
