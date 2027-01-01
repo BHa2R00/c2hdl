@@ -1628,7 +1628,10 @@ static void translate_msp430(Instruction *item)
         mark_register("msp_entry");
         mark_register(msp_stack_register());
         item->target = (uint32_t)src->value;
-        item->has_target = 1;
+        /* `call r4` has no literal target: the register's unused value field
+         * would otherwise become a bogus address 0 and send the liveness
+         * analysis down a nonexistent edge. */
+        item->has_target = !indirect;
         sb_init(&b);
         sb_printf(&b, "if(!valid) begin %s <= %s - 2; addr = $signed(%s) - $signed(2); valid <= 1; write <= 1; size <= 2; wdata <= pc + %d; ",
                   msp_stack_register(), msp_stack_register(), msp_stack_register(),
@@ -3790,6 +3793,20 @@ static uint32_t max_instruction_pc(void)
 
 static size_t next_group(size_t first);
 static void emit_next_state(FILE *out, const Instruction *item, int blocking, const char *indent);
+/* One register definition inside a --opt1 group: the flat RHS text, the
+ * destination register, whether it is a plain single assignment, and whether
+ * its write still has to be emitted (it escaped, it is seen later, or it could
+ * not be spliced). */
+typedef struct {
+    char *rhs;
+    int rd;
+    int simple;
+    int emit;
+} Opt1Atom;
+static void emit_opt1_pure_group(FILE *out, const Config *cfg, size_t first,
+                                 size_t last, size_t mask_first);
+static Opt1Atom *opt1_build_atoms(size_t first, size_t last, size_t mask_first);
+static uint32_t opt1_text_writes(const char *text);
 
 /* Dense state index of an architectural pc.  A pc that is not a group leader
  * (a branch target inside a merged run, or a microstep pc) has no state of its
@@ -4345,6 +4362,39 @@ static void emit_msp_optimized_group(FILE *out, const Config *cfg,
         }
         if (!has_memory && last > first) {
             size_t group_state = state_for_pc(ins[first].pc);
+            if (cfg->opt1 && target_is_msp430()) {
+                /* The whole run is one blocking chain, so a plain register
+                 * assignment can be forwarded into its consumer and a dead
+                 * write dropped, exactly as on RISC-V. */
+                size_t count = last - first;
+                Opt1Atom *atoms = opt1_build_atoms(first, last, first);
+                size_t k;
+                emit_debug(out, cfg, &ins[first]);
+                fprintf(out, "      %lu : begin ",
+                        (unsigned long)group_state);
+                for (k = 0; k < count; ++k) {
+                    const Instruction *item = &ins[first + k];
+                    if (k != 0)
+                        emit_debug(out, cfg, item);
+                    if (!atoms[k].simple) {
+                        emit_state_body(out, item, item->body, 1, item->pc);
+                        fputc(' ', out);
+                    } else if (atoms[k].emit) {
+                        fprintf(out, "%s = %s; ",
+                                reg_names[atoms[k].rd], atoms[k].rhs);
+                        free(atoms[k].rhs);
+                    } else {
+                        /* A line comment here would swallow the state
+                         * transition that shares this line, so the dropped
+                         * write is only counted. */
+                        free(atoms[k].rhs);
+                    }
+                }
+                emit_next_state(out, &ins[last - 1], 1, "      ");
+                fprintf(out, " end\n");
+                free(atoms);
+                return;
+            }
             emit_debug(out, cfg, &ins[first]);
             fprintf(out, "      %lu : begin ", (unsigned long)group_state);
             for (i = first; i < last; ++i) {
@@ -4485,13 +4535,6 @@ static void emit_pure_instruction(FILE *out, const Config *cfg, const Instructio
     }
 }
 
-typedef struct {
-    char *rhs;
-    int rd;
-    int simple;
-    int emit;
-} Opt1Atom;
-
 /* Return a simple architectural-register assignment and its RHS source range. */
 static int opt1_simple_assignment(const Instruction *item, int *rd,
                                   const char **rhs_begin, const char **rhs_end)
@@ -4571,6 +4614,14 @@ static void opt1_instruction_access(const Instruction *item,
         int data = register_index(item->mem_rd);
         if (base >= 0)
             *reads |= (uint32_t)1u << base;
+        if (!target_is_riscv() && item->body) {
+            /* An MSP430 ALU instruction whose source is in memory accumulates
+             * into a register (`msp_tmp = (r4 + msp_ld); ... r4 <= msp_tmp;`),
+             * so the body reads registers the mem_* fields do not mention. */
+            *reads |= opt1_register_reads(item->body,
+                                          item->body + strlen(item->body));
+            *writes |= opt1_text_writes(item->body);
+        }
         if (item->mem_load) {
             if (data >= 0)
                 *writes |= (uint32_t)1u << data;
@@ -4607,24 +4658,78 @@ static void opt1_instruction_access(const Instruction *item,
         *writes = (uint32_t)1u << rd;
         *reads = opt1_register_reads(rhs_begin, rhs_end);
     } else if (item->body) {
-        /* Unknown side effects are conservatively treated as register readers. */
+        /* Unknown side effects are conservatively treated as register readers.
+         * MSP430/ARM bodies are several statements (`msp_tmp = ...; sr_n <= ...;
+         * r4 <= msp_tmp;`), so the writes are read off the text as well:
+         * otherwise a definition would survive a write the body performs. */
         *reads = opt1_register_reads(item->body, item->body + strlen(item->body));
+        if (!target_is_riscv())
+            *writes = opt1_text_writes(item->body);
     }
 }
 
 static uint32_t opt1_external_return_live(void)
 {
+    int reg;
+    uint32_t live;
+    if (target_is_msp430()) {
+        /* MSP430 C ABI: r1 is the stack pointer and r4-r10 are callee-saved.
+         * r11-r15 (scratch, arguments and return values) are caller-saved and
+         * stay eligible for dead-write elimination. */
+        live = (uint32_t)1u << 1;
+        for (reg = 4; reg <= 10; ++reg)
+            live |= (uint32_t)1u << reg;
+        return live;
+    }
+    if (target_is_arm()) {
+        /* AAPCS: r4-r11 callee-saved, r13 the stack pointer, r14 the link. */
+        live = ((uint32_t)1u << 13) | ((uint32_t)1u << 14);
+        for (reg = 4; reg <= 11; ++reg)
+            live |= (uint32_t)1u << reg;
+        return live;
+    }
     /* At the external sentinel preserve the C ABI stack/global pointers,
      * callee-saved registers, and return values.  Caller-saved temporaries such
      * as t0/t1 remain eligible for dead-write elimination. */
-    uint32_t live = ((uint32_t)1u << 1) | ((uint32_t)1u << 2) |
-                    ((uint32_t)1u << 3) | ((uint32_t)1u << 11) |
-                    ((uint32_t)1u << 12) | ((uint32_t)1u << 23) |
-                    ((uint32_t)1u << 24);
-    int reg;
+    live = ((uint32_t)1u << 1) | ((uint32_t)1u << 2) |
+           ((uint32_t)1u << 3) | ((uint32_t)1u << 11) |
+           ((uint32_t)1u << 12) | ((uint32_t)1u << 23) |
+           ((uint32_t)1u << 24);
     for (reg = 16; reg <= 27; ++reg) /* s2 through s11 */
         live |= (uint32_t)1u << reg;
     return live;
+}
+
+/* Every architectural register the text assigns, read off `X <=` and `X =`. */
+static uint32_t opt1_text_writes(const char *text)
+{
+    uint32_t writes = 0;
+    const char *p = text;
+    while (*p) {
+        char token[ARG_CAP];
+        size_t length = 0;
+        const char *q;
+        int reg;
+        if (!(isalpha((unsigned char)*p) || *p == '_')) {
+            ++p;
+            continue;
+        }
+        while (isalnum((unsigned char)*p) || *p == '_') {
+            if (length + 1 < sizeof(token))
+                token[length++] = *p;
+            ++p;
+        }
+        token[length] = '\0';
+        q = p;
+        while (*q == ' ' || *q == '\t')
+            ++q;
+        if (q[0] == '=' || (q[0] == '<' && q[1] == '=')) {
+            reg = register_index(token);
+            if (reg >= 0)
+                writes |= (uint32_t)1u << reg;
+        }
+    }
+    return writes;
 }
 
 /* Global CFG liveness prevents a group-local dead-looking temporary from being
@@ -4661,7 +4766,10 @@ static void opt1_analyze_liveness(void)
                 for (j = 0; j + 1 < ins_count; ++j)
                     if (ins[j].flags & INS_LINK)
                         out |= live_in[j + 1];
-            } else if (streq(ins[i].op, "jr") || streq(ins[i].op, "jalr")) {
+            } else if (streq(ins[i].op, "jr") || streq(ins[i].op, "jalr") ||
+                       ((ins[i].flags & INS_CONTROL) && !ins[i].has_target)) {
+                /* An indirect transfer (`jr`, `jalr`, MSP430 `call rN`) can
+                 * reach any converted function, so nothing is known dead. */
                 out = UINT32_MAX;
             } else {
                 if (i + 1 < ins_count)
@@ -4783,20 +4891,31 @@ static char *opt1_substitute(const char *begin, const char *end,
          * splice of that same text reads the already-shifted a4 and shifts it
          * again.  `forbid` records the definitions already known to be
          * emitted; the two sides are resolved by a fixed point in the caller. */
-        if (reg >= 0 && active[reg] >= 0 && !forbid[active[reg]]) {
-            /* A sized cast preserves the architectural truncation that used to
-             * happen when the intermediate RHS was assigned to its register. */
-            sb_printf(&result, "(%d'(", msb + 1);
-            sb_printf(&result, "%s", atoms[active[reg]].rhs);
-            sb_printf(&result, "))");
-            ++*forwarded;
-        } else {
-            /* The token names a live definition but could not be spliced, so
-             * that definition has to stay written; the expression that would
-             * have carried its value is not emitted. */
-            if (reg >= 0 && active[reg] >= 0)
-                *unconsumed |= (uint32_t)1u << reg;
-            sb_printf(&result, "%.*s", (int)(p - start), start);
+        {
+            /* A splice pastes `(WIDTH'(expr))` in place of the register, and
+             * Verilog has no bit-select on that parenthesized value, so a token
+             * that is itself selected (`r10[7:0]`) must keep the register. */
+            const char *after = p;
+            int selected;
+            while (after < end && (*after == ' ' || *after == '\t'))
+                ++after;
+            selected = after < end && *after == '[';
+            if (reg >= 0 && active[reg] >= 0 && !forbid[active[reg]] && !selected) {
+                /* A sized cast preserves the architectural truncation that used
+                 * to happen when the intermediate RHS was assigned to its
+                 * register. */
+                sb_printf(&result, "(%d'(", msb + 1);
+                sb_printf(&result, "%s", atoms[active[reg]].rhs);
+                sb_printf(&result, "))");
+                ++*forwarded;
+            } else {
+                /* The token names a live definition but could not be spliced,
+                 * so that definition has to stay written; the expression that
+                 * would have carried its value is not emitted. */
+                if (reg >= 0 && active[reg] >= 0)
+                    *unconsumed |= (uint32_t)1u << reg;
+                sb_printf(&result, "%.*s", (int)(p - start), start);
+            }
         }
     }
     if (result.len > OPT1_EXPR_CAP) {
@@ -4810,8 +4929,12 @@ static char *opt1_substitute(const char *begin, const char *end,
 /* Greedy pairwise forwarding is a fixed point in one pass: every forwarded RHS
  * is immediately available to the next instruction, which recursively enables
  * three-or-more-instruction chains without rescanning the program. */
-static void emit_opt1_pure_group(FILE *out, const Config *cfg,
-                                 size_t first, size_t last, size_t mask_first)
+/* Decide, for one straight-line run of instructions that all execute in one
+ * blocking chain, which register definitions can be forwarded into their
+ * consumers and which writes are dead.  The result is the same analysis for
+ * every target; only the emission differs (RISC-V writes `reg = expr` after a
+ * non-blocking state update, MSP430/ARM keep the body text). */
+static Opt1Atom *opt1_build_atoms(size_t first, size_t last, size_t mask_first)
 {
     size_t count = last - first;
     Opt1Atom *atoms = xcalloc(count, sizeof(*atoms));
@@ -4912,6 +5035,15 @@ static void emit_opt1_pure_group(FILE *out, const Config *cfg,
     opt1_exact_masks[mask_first] &= exact;
     if (forwarded_before != opt1_forwarded || eliminated_before != opt1_eliminated)
         ++opt1_changed_regions;
+    return atoms;
+}
+
+static void emit_opt1_pure_group(FILE *out, const Config *cfg,
+                                 size_t first, size_t last, size_t mask_first)
+{
+    size_t count = last - first;
+    Opt1Atom *atoms = opt1_build_atoms(first, last, mask_first);
+    size_t i;
     for (i = 0; i < count; ++i) {
         const Instruction *item = &ins[first + i];
         if (!atoms[i].simple) {
@@ -5918,11 +6050,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "c2hdl: --axi is not implemented for target %s\n", cfg.cpu);
         return 2;
     }
-    if (cfg.opt1 && !target_is_riscv()) {
-        /* --opt1 rewrites RISC-V register-to-register chains.  The MSP430/ARM
-         * targets keep the architectural pc as the state register and their
-         * --opt merges pure runs, so accepting --opt1 would silently change
-         * nothing; reject it instead. */
+    if (cfg.opt1 && !target_is_riscv() && !target_is_msp430()) {
+        /* --opt1 forwards a register definition into its consumer and drops
+         * dead writes.  MSP430 shares the analysis in its dense blocking
+         * chain; ARM's instruction bodies still go through the arm_tmp carrier
+         * and the condition flags, so it keeps refusing rather than silently
+         * doing nothing. */
         fprintf(stderr, "c2hdl: --opt1 is not implemented for target %s\n", cfg.cpu);
         return 2;
     }
