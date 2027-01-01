@@ -48,10 +48,13 @@ example 清单（11 个 .c）：
       `.c2hdl-regress/rv32e/binarysearch/gc.o.s` 计数为 0）。`helloworld` 与
       `prime` 仍然是交互式程序，不进入本 harness。
 - [ ] pqivf 是否纳入本轮回归（只测 6 个内核包装？）。
-      **本轮未纳入**：非 SIM 路径只导出 6 个 `pq_hw_*` 包装，但 `example/pqivf.c`
-      在 `#else` 分支里自己 `typedef unsigned int size_t;` 之后 `#include "string.h"`，
-      与 `tests/drivers/stub/string.h`（本来要声明 memcpy/strlen）的 `size_t` 冲突；
-      要在 c2hdl 上编译需先改 example 或给 pqivf 单独的 include 路径。留到后续决定。
+      **本轮未纳入**：非 SIM 路径只导出 6 个 `pq_hw_*` 包装。原先记录的
+      `size_t`/`string.h` 冲突已不存在——`tests/drivers/stub/string.h` 现在是空
+      头（memcpy/memset 移到 `support_hwstring.c`），example 自备 `size_t` 不再与之
+      冲突。但 pqivf 仍无法在 c2hdl 上编译：非 SIM 分支 `#include "string.h"` 后
+      直接调用 `strlen`/`memcpy`，而空 stub 不再提供原型，`-Werror=implicit-function-declaration`
+      下报 2 处隐式声明错误。纳入回归需给 pqivf 补声明或单独的 include 路径。
+      留到后续决定。
 - [x] “所有并行化优化”在新目标上是否包含 `--opt1`。**理解为包含**，本轮为
       rv32 之外的目标实现 `--opt1` 的工作仍然未完成（见 §5.2、§7），arm/msp430
       继续显式拒绝（rc 2），回归把它们记为 `opt1=unsupported`。
