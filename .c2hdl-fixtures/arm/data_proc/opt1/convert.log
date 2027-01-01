@@ -1,0 +1,2 @@
+c2hdl: 57 instructions -> 44 superstates, max 3 instructions/state, 17 memory superstates
+c2hdl: --opt1 forwarded 4 register reads, eliminated 4 dead writes in 4 code regions

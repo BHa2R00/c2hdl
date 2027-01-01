@@ -163,7 +163,8 @@ run_fixture() {
       local rc=0
       run_variant "$work/$run_name" "$run_name" "$src" "${flags[@]}" || rc=$?
       if [[ $rc == 2 ]]; then
-        # The target rejects the variant (ARM --opt1): skip it like regress.sh.
+        # The target rejects the variant (an unimplemented feature): skip it
+        # like regress.sh does.
         rm -rf "$work/$run_name"
         reported+="$run_name unsupported | "
         continue

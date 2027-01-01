@@ -193,7 +193,7 @@ the original one-instruction-per-state FSM for differential regression:
 </pre>
 
 `--opt1` implies `--opt` and adds greedy dataflow forwarding plus dead register
-write elimination. RV32E/I/M and MSP430 implement it; ARM still rejects it. In
+write elimination. RV32E/I/M, MSP430 and ARM implement it. In
 each pure combinational, memory-issue, or memory-complete
 region, a definition such as `r1 = r2 + r3` can be folded into the following
 `r4 = r1 * a1`, producing `r4 = (r2 + r3) * a1`. The substituted expression is
@@ -216,6 +216,16 @@ analysis does run: `tests/fixtures/msp430/chains.s` chains values through
 r11-r15 and reports `--opt1 forwarded 7 register reads, eliminated 7 dead
 writes in 4 code regions`, with the same final RAM as `--no-opt`.
 
+ARM takes part in the same analysis, but only for instructions whose entire
+architectural effect is one register write: unconditional, flag-free
+data-processing (`mov/mvn/and/eor/orr/bic/add/sub/rsb`), `mul`/`mla` without
+`S`, and flag-free `lsl/lsr/asr`. An instruction that writes NZCV, a memory
+transaction, a branch, or an `adc/sbc/rsc` form keeps its full body text and is
+never forwarded through, so the flag side effects stay in place. In the example
+set `tea` reports `--opt1 forwarded 13 register reads, eliminated 13 dead
+writes in 7 code regions` with the same final RAM as `--no-opt`, and
+`insertsort`/`quicksort` 2 each; the other images have no eligible run.
+
 ### Architecture support matrix
 
 `c2hdl.c` converts the disassembly of several targets. The converter decodes
@@ -228,7 +238,7 @@ dense `mealy_state` numbering.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `rv32e`, `rv32em`, `rv32i`, `rv32im`, `rv64i` | dense `mealy_state` | 32/64-bit | little | `lw/lh/lb` + signed/unsigned | yes | yes | yes |
 | `msp430` | dense `mealy_state` | 16-bit | little | `.w`/`.b` at byte addresses | dense blocking chain | yes (no eligible run in the current examples) | yes |
-| `arm` (`armv4t-a32`) | dense `mealy_state` | 32-bit | little | word/halfword/byte, signed loads | dense blocking chain | rejected | yes |
+| `arm` (`armv4t-a32`) | dense `mealy_state` | 32-bit | little | word/halfword/byte, signed loads | dense blocking chain | yes (flag-free single-register instructions only) | yes |
 
 Both non-RISC-V targets use the same dense `mealy_state` numbering as RV32
 under `--opt` (a microstep inside a multi-step instruction keeps the state and
@@ -333,7 +343,7 @@ final RAM between variants. The AXI and random-ready runs are checked but not
 printed; the reported line is the instruction count, the superstate statistics
 and the cycle counts for the plain runs.
 
-A variant the target rejects (`--opt1` on `arm`, which exits with status 2) is
+A variant the target rejects (an unimplemented feature, exit status 2) is
 reported as `opt1=unsupported` and the rest of the target still runs.
 `bash tests/regress.sh all` walks every implemented target and skips the
 ones with no linker script yet (currently `m68k`) instead of failing; naming

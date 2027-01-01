@@ -14,12 +14,12 @@
 | 目标 | parser | `--opt` | `--opt1` | `--axi` |
 | --- | --- | --- | --- | --- |
 | rv32e/em/i/im/rv64i | 有 | 稠密 `mealy_state` 超状态调度 | 有 | 有 |
-| arm (armv4t-a32) | 有 | 稠密 `mealy_state` 超状态调度 | 拒绝 | 有 |
+| arm (armv4t-a32) | 有 | 稠密 `mealy_state` 超状态调度 | 有（无标志单寄存器指令） | 有 |
 | msp430 | 有 | 稠密 `mealy_state` 超状态调度 | 有（当前例子的转发统计为 0） | 有 |
 | m68k | 无 | - | - | - |
 
-（本表已更新：arm/msp430 的 `--axi` 已实现并进入回归；msp430 的 `--opt1`
-已实现并被回归执行，arm 仍显式拒绝，见 §5.2 / §7。）
+（本表已更新：arm/msp430 的 `--axi`、`--opt1` 都已实现并进入回归，
+见 §5.2 / §7。）
 
 已复现的缺口（下面几条是开工时的记录，逐条状态见 §4–§8）：
 - rv32im `prime`：`rem` 未映射 → `warning: unmapped instruction at 00000528: rem`，被发成 NOP。
@@ -55,9 +55,10 @@ example 清单（11 个 .c）：
       直接调用 `strlen`/`memcpy`，而空 stub 不再提供原型，`-Werror=implicit-function-declaration`
       下报 2 处隐式声明错误。纳入回归需给 pqivf 补声明或单独的 include 路径。
       留到后续决定。
-- [x] “所有并行化优化”在新目标上是否包含 `--opt1`。**理解为包含**，本轮为
-      rv32 之外的目标实现 `--opt1` 的工作仍然未完成（见 §5.2、§7），arm/msp430
-      继续显式拒绝（rc 2），回归把它们记为 `opt1=unsupported`。
+- [x] “所有并行化优化”在新目标上是否包含 `--opt1`。**理解为包含**：
+      rv32 之外的目标都实现了 `--opt1`（msp430 见 §7、arm 见 §5.2），
+      回归对 rv32e/rv32i/rv32im/msp430/arm 都跑 `opt1` 档，不再有
+      `opt1=unsupported`。
 - [x] “默认使用 axi”是指回归 harness 强制 `--axi`，而 c2hdl 默认接口仍为 native。
       **采用**：`tests/regress.sh` 的 `AXI` 默认是 1（跑 `--axi` 变体），
       `c2hdl` 本身的默认仍是 native 接口。
@@ -80,7 +81,7 @@ example 清单（11 个 .c）：
 - [x] `git mv TODO.md ARCHTODO.md`（保留规范全文与既有复选项），本文件成为新的 TODO.md。
 - [x] 后续引用规范一律指向 `ARCHTODO.md`；完成项回填到 `ARCHTODO.md` 复选框。
       已回填：157 项里 85 项标 `[x]`、72 项仍 `[ ]`。只勾有实测依据的条目；
-      仍开放的包括 m68k 全部、ARM 的 `--opt1`、
+      仍开放的包括 m68k 全部、
       flags 读写元数据与活性判断、微步骤 substep 调试编号、
       MSP430 `pc/sp/sr/cg` 别名与 SP 字节自动递增规则、m68k 的
       `c2hdl.sh`/`test-arch.sh`/linker script、`ARCHTODO §8.2/§8.3` 定向 fixture。
@@ -156,14 +157,23 @@ example 清单（11 个 .c）：
       `mealy_state_arch(mealy_state)` 驱动的 wire。`--no-opt` 仍用 flat `pc`。
       `tests/fixtures.sh arm` 三档全 PASS，`tests/regress.sh arm` 全 PASS。
 - [ ] NZCV 读写元数据 + 活性判断，条件执行不破坏顺序。**未做**。
-- [ ] 实现 ARM 的 `--opt1`。**未做**，仍然显式拒绝（`--opt1 is not implemented
-      for target arm`，rc 2），回归记为 `opt1=unsupported`——不会静默无操作。
+- [x] 实现 ARM 的 `--opt1`。ARM 的指令把“纯单寄存器写”的平坦形式另存到
+      `Instruction.opt1_rhs`（无 `S`、无条件后缀的 `mov/mvn/and/eor/orr/bic/
+      add/sub/rsb`、无 `S` 的 `mul/mla`、无标志的 `lsl/lsr/asr`），
+      `opt1_simple_assignment` 优先用它，于是与 MSP430/RV32 共用同一份
+      `opt1_build_atoms` 分析。写 NZCV、访存、分支、`adc/sbc/rsc`（读进位）
+      一律不给平坦形式，仍走完整 body 文本，标志副作用不会被转发破坏。
+      实测：`tests/fixtures.sh arm` 四档（base/base_rnd/opt/opt1）全 PASS；
+      `tests/regress.sh arm` 8 个 driver 的 base/opt/opt1 + 随机 ready + axi
+      全 PASS 且最终 RAM 与 golden 一致；`tea` 转发 13 读/13 死写（7 个区域），
+      `insertsort`/`quicksort` 各 2，其余为 0。
 - [x] 实现 `--axi`（32 位小端、WSTRB/byte lane、反压）：commit `11adace`；
       回归对 8 个 example 都跑了 base/opt 的 `--axi` 变体并比对最终 RAM。
 - [x] `--no-opt` 与 `--opt` 共用同一 lowering，结果一致（回归逐 example 比对最终 RAM）。
 5.3 驱动与回归
 - [x] `c2hdl.sh`：`-arch arm` 走 C 路线、`-objcopy` 覆盖、`-mabi` 拒绝、`arm.ld`；
-      README 矩阵已更新，`--opt1` 仍标 rejected（与实际一致）。
+      README 矩阵已更新，`--opt1` 一栏改为“有（无标志单寄存器指令）”
+      （与实际一致）。
 - [x] `test-arch.sh arm`：已跑 `example/directed.c` + 宿主机 golden（29 值），
       并把 8 个 driver 口径接进 `test-arch.sh`（委派 `tests/regress.sh arm`），
       再加 ARM 覆盖清单校验。✅ commit `c337f22`
@@ -231,8 +241,7 @@ example 清单（11 个 .c）：
       （“打开所有 opt”取 `--opt1`）。
 - [x] 同一 example × 同一输入，输出表：指令数、超状态数、最大超状态长度、opt1
       转发/死写统计、base/opt/opt1/opt+axi 周期、HDL 行数 → `PERF.md`。
-- [x] 全部真实 iverilog 仿真；不支持项如实列原因（arm/msp430 的 opt1=unsupported、
-      m68k 整体未实现），不造数。
+- [x] 全部真实 iverilog 仿真；不支持项如实列原因（m68k 整体未实现），不造数。
 - [x] 结论写入 `PERF.md`，并在 README 的 `tests/regress.sh` 一节引用。
 
 ## 9. 交付检查

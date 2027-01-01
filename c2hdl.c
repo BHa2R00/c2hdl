@@ -122,6 +122,11 @@ typedef struct {
      * and whether --opt may fold this instruction into a blocking chain. */
     char raw[256];
     int arm_mergeable;
+    /* ARM: a flag-free unconditional data-processing instruction whose whole
+     * effect is one register write is also a plain assignment for --opt1.
+     * NULL for anything else (flag writers, memory, control, shifter forms). */
+    char *opt1_rhs;
+    int opt1_rd;
 } Instruction;
 
 typedef struct {
@@ -2269,6 +2274,31 @@ static void arm_emit_operand2(Instruction *item, StrBuf *b, const char *text,
     arm_emit_shifter(b, expr, &sh);
 }
 
+/* The --opt1 plain-assignment form of an ARM data-processing instruction: an
+ * unconditional, flag-free operation whose operand2 is an immediate or a bare
+ * register.  Anything that writes flags or shifts through arm_shift_fn keeps
+ * its full body text and stays a non-simple atom. */
+static int arm_plain_operand2(Instruction *item, const char *text,
+                              const char *shift_text, char *out, size_t cap)
+{
+    long long value;
+    int reg;
+    (void)item;
+    if (text[0] == '#') {
+        if (!parse_integer(text + 1, &value))
+            return 0;
+        (void)snprintf(out, cap, "32'h%08X", (uint32_t)value);
+        return 1;
+    }
+    if (shift_text)
+        return 0;
+    reg = arm_reg_of(text);
+    if (reg < 0 || reg == 15)
+        return 0;
+    copy_string(out, cap, reg_names[reg]);
+    return 1;
+}
+
 static void arm_dp(Instruction *item, const ArmOpcode *op, ArmTokens *t)
 {
     const char *base = op->base;
@@ -2395,6 +2425,43 @@ static void arm_dp(Instruction *item, const ArmOpcode *op, ArmTokens *t)
     item->arm_mergeable = (op->cond[0] == '\0') && rd != 15 &&
                           rn != 15 &&
                           !(t->count > op2_index && arm_operand_reads_pc(t->text[op2_index]));
+    if (!setflags && op->cond[0] == '\0' && rd >= 0 && rd != 15 &&
+        (rn < 0 || rn != 15)) {
+        char op2_expr[ARG_CAP];
+        const char *shift_text = op2_index + 1 < t->count ? t->text[op2_index + 1] : NULL;
+        if (arm_plain_operand2(item, t->text[op2_index], shift_text,
+                               op2_expr, sizeof(op2_expr))) {
+            const char *rn_expr = rn >= 0 ? reg_names[rn] : "";
+            StrBuf p;
+            sb_init(&p);
+            if (streq(base, "mov"))
+                sb_printf(&p, "%s", op2_expr);
+            else if (streq(base, "mvn"))
+                sb_printf(&p, "~%s", op2_expr);
+            else if (streq(base, "and"))
+                sb_printf(&p, "(%s & %s)", rn_expr, op2_expr);
+            else if (streq(base, "eor"))
+                sb_printf(&p, "(%s ^ %s)", rn_expr, op2_expr);
+            else if (streq(base, "orr"))
+                sb_printf(&p, "(%s | %s)", rn_expr, op2_expr);
+            else if (streq(base, "bic"))
+                sb_printf(&p, "(%s & ~%s)", rn_expr, op2_expr);
+            else if (streq(base, "add"))
+                sb_printf(&p, "(%s + %s)", rn_expr, op2_expr);
+            else if (streq(base, "sub"))
+                sb_printf(&p, "(%s - %s)", rn_expr, op2_expr);
+            else if (streq(base, "rsb"))
+                sb_printf(&p, "(%s - %s)", op2_expr, rn_expr);
+            /* adc/sbc/rsc read the carry flag, which is not a register the
+             * forwarding analysis tracks, so they stay non-simple. */
+            if (p.len) {
+                item->opt1_rd = rd;
+                item->opt1_rhs = p.s;
+            } else {
+                free(p.s);
+            }
+        }
+    }
 }
 
 /* lsl/lsr/asr/ror/rrx are the canonical objdump spellings of mov-with-shift. */
@@ -2447,6 +2514,28 @@ static void arm_shift_alias(Instruction *item, const ArmOpcode *op, ArmTokens *t
         arm_cond_end(&b, guarded);
         item->body = b.s;
         item->arm_mergeable = (op->cond[0] == '\0') && rm != 15;
+        /* A flag-free shift is a plain assignment.  arm_shift_fn's amount
+         * rules (0 leaves the value, >=32 clears or sign-fills) coincide with
+         * Verilog's for `<<`, `>>` and `$signed >>>`, and only a flag-setting
+         * instruction consumes the shifter carry this form drops. */
+        if (!setflags && op->cond[0] == '\0' && rm != 15 && sh.given == 1 &&
+            sh.type >= 0 && sh.type <= 2 &&
+            !(sh.is_reg && sh.reg == 15)) {
+            char amount[ARG_CAP];
+            StrBuf p;
+            const char *plain = sh.type == 0 ? "<<" : sh.type == 1 ? ">>" : ">>>";
+            if (sh.is_reg)
+                (void)snprintf(amount, sizeof(amount), "%s[7:0]", reg_names[sh.reg]);
+            else
+                (void)snprintf(amount, sizeof(amount), "%d", (int)sh.amount);
+            sb_init(&p);
+            if (sh.type == 2)
+                sb_printf(&p, "($signed(%s) >>> %s)", reg_names[rm], amount);
+            else
+                sb_printf(&p, "(%s %s %s)", reg_names[rm], plain, amount);
+            item->opt1_rd = rd;
+            item->opt1_rhs = p.s;
+        }
     }
 }
 
@@ -2484,6 +2573,17 @@ static void arm_mul(Instruction *item, const ArmOpcode *op, ArmTokens *t)
     arm_cond_end(&b, guarded);
     item->body = b.s;
     item->arm_mergeable = op->cond[0] == '\0';
+    if (!op->has_s && op->cond[0] == '\0' && rd != 15 && rm != 15 && rs != 15 &&
+        (!is_mla || rn != 15)) {
+        StrBuf p;
+        sb_init(&p);
+        if (is_mla)
+            sb_printf(&p, "(%s * %s + %s)", reg_names[rm], reg_names[rs], reg_names[rn]);
+        else
+            sb_printf(&p, "(%s * %s)", reg_names[rm], reg_names[rs]);
+        item->opt1_rd = rd;
+        item->opt1_rhs = p.s;
+    }
 }
 
 typedef struct {
@@ -4362,10 +4462,12 @@ static void emit_msp_optimized_group(FILE *out, const Config *cfg,
         }
         if (!has_memory && last > first) {
             size_t group_state = state_for_pc(ins[first].pc);
-            if (cfg->opt1 && target_is_msp430()) {
+            if (cfg->opt1 && (target_is_msp430() || target_is_arm())) {
                 /* The whole run is one blocking chain, so a plain register
                  * assignment can be forwarded into its consumer and a dead
-                 * write dropped, exactly as on RISC-V. */
+                 * write dropped, exactly as on RISC-V.  ARM's flag-free
+                 * data-processing instructions carry their plain form in
+                 * opt1_rhs; everything else keeps its body text. */
                 size_t count = last - first;
                 Opt1Atom *atoms = opt1_build_atoms(first, last, first);
                 size_t k;
@@ -4544,6 +4646,12 @@ static int opt1_simple_assignment(const Instruction *item, int *rd,
     const char *end;
     char lhs[ARG_CAP];
     size_t length;
+    if (item->opt1_rhs) {
+        *rd = item->opt1_rd;
+        *rhs_begin = item->opt1_rhs;
+        *rhs_end = item->opt1_rhs + strlen(item->opt1_rhs);
+        return 1;
+    }
     if (!item->body || !(assignment = strstr(item->body, "<=")) ||
         strstr(assignment + 2, "<="))
         return 0;
@@ -6050,12 +6158,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "c2hdl: --axi is not implemented for target %s\n", cfg.cpu);
         return 2;
     }
-    if (cfg.opt1 && !target_is_riscv() && !target_is_msp430()) {
+    if (cfg.opt1 && !target_is_riscv() && !target_is_msp430() && !target_is_arm()) {
         /* --opt1 forwards a register definition into its consumer and drops
-         * dead writes.  MSP430 shares the analysis in its dense blocking
-         * chain; ARM's instruction bodies still go through the arm_tmp carrier
-         * and the condition flags, so it keeps refusing rather than silently
-         * doing nothing. */
+         * dead writes.  MSP430 and ARM share the analysis in their dense
+         * blocking chains; an ARM instruction takes part only when it is a
+         * flag-free unconditional data-processing op whose entire effect is
+         * one register write (opt1_rhs). */
         fprintf(stderr, "c2hdl: --opt1 is not implemented for target %s\n", cfg.cpu);
         return 2;
     }
