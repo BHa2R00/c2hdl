@@ -1,0 +1,2 @@
+PASS: 38 cycles
+tb.sv:361: $finish called at 415000 (1ps)

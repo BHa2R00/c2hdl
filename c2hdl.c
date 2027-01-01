@@ -2212,6 +2212,14 @@ static void arm_emit_shifter(StrBuf *b, const char *value_expr, const ArmShift *
  * An immediate is direct; the ARM assembler encodes anything wider than 8
  * bits rotated, in which case the rotated-out bit (bit 31) is the shifter
  * carry, while an 8-bit immediate leaves the carry unchanged. */
+/* True when an operand reads pc, i.e. the generated text contains `pc + 8`
+ * read against the *state* address.  Such an instruction cannot share a state
+ * with its neighbours, because a merged group is emitted at its leader's pc. */
+static int arm_operand_reads_pc(const char *text)
+{
+    return arm_reg_of(text) == 15;
+}
+
 static void arm_emit_operand2(Instruction *item, StrBuf *b, const char *text,
                               const char *shift_text)
 {
@@ -2373,7 +2381,13 @@ static void arm_dp(Instruction *item, const ArmOpcode *op, ArmTokens *t)
     }
     arm_cond_end(&b, guarded);
     item->body = b.s;
-    item->arm_mergeable = (op->cond[0] == '\0') && rd != 15;
+    /* An instruction that reads pc emits `pc + 8` read as the *state* address,
+     * so it may not share a state with its neighbours: a merged group is
+     * emitted at its leader's pc, which would be that neighbour's address.
+     * tst/teq/cmp/cmn read pc through arm_op1 only, which the same test covers. */
+    item->arm_mergeable = (op->cond[0] == '\0') && rd != 15 &&
+                          rn != 15 &&
+                          !(t->count > op2_index && arm_operand_reads_pc(t->text[op2_index]));
 }
 
 /* lsl/lsr/asr/ror/rrx are the canonical objdump spellings of mov-with-shift. */
@@ -2425,7 +2439,7 @@ static void arm_shift_alias(Instruction *item, const ArmOpcode *op, ArmTokens *t
             sb_printf(&b, "sr_n <= arm_tmp[31]; sr_z <= (arm_tmp == 32'd0); sr_c <= arm_shc; ");
         arm_cond_end(&b, guarded);
         item->body = b.s;
-        item->arm_mergeable = op->cond[0] == '\0';
+        item->arm_mergeable = (op->cond[0] == '\0') && rm != 15;
     }
 }
 
