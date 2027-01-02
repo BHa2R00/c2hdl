@@ -1883,7 +1883,7 @@ static void translate_msp430(Instruction *item)
             free(srcbyte.s);
             free(dstbuf.s);
             free(effect.s);
-            free(result.s);
+            /* This branch never builds `result`, so there is nothing to free. */
             return;
         }
         if (dst && msp_operand_is_memory(dst) &&
@@ -2562,7 +2562,15 @@ static void arm_shift_alias(Instruction *item, const ArmOpcode *op, ArmTokens *t
     } else {
         if (t->count != 3)
             arm_unsupported(item, "shift expects Rd, Rm, #imm|Rs");
-        (void)snprintf(shift_text, sizeof(shift_text), "%s %s", base, t->text[2]);
+        {
+            size_t blen = strlen(base);
+            size_t alen = strlen(t->text[2]);
+            if (blen + 1 + alen >= sizeof(shift_text))
+                arm_unsupported(item, "shift amount text is too long");
+            memcpy(shift_text, base, blen);
+            shift_text[blen] = ' ';
+            memcpy(shift_text + blen + 1, t->text[2], alen + 1);
+        }
     }
     rd = arm_reg_of(t->text[0]);
     rm = arm_reg_of(t->text[1]);
